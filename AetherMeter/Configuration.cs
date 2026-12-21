@@ -1,0 +1,60 @@
+using System;
+using Dalamud.Configuration;
+using Dalamud.Plugin;
+
+namespace AetherMeter;
+
+public enum CombatDataSource
+{
+    NativeStandalone = 0,
+    OverlayWebSocket = 1,
+}
+
+[Serializable]
+public sealed class Configuration : IPluginConfiguration
+{
+    public int Version { get; set; } = 2;
+
+    // Data Source
+    public CombatDataSource DataSource { get; set; } = CombatDataSource.NativeStandalone;
+    public bool NativePartyAndSelfOnly { get; set; } = true;
+    public bool NativeOwnDoTsOnly { get; set; } = true;
+    public int NativeResetSeconds { get; set; } = 30;
+    public string WebSocketUrl { get; set; } = "ws://127.0.0.1:10501/ws";
+    public bool AutoConnect { get; set; } = true;
+
+    // Visibility & Behavior
+    public bool ShowMeter { get; set; } = true;
+    public bool TestMode { get; set; } = false;
+    public bool HideOutOfCombat { get; set; } = false;
+    public bool HideInCutscenes { get; set; } = true;
+    public bool LockWindow { get; set; } = false;
+    public bool AnonymizeNames { get; set; } = false;
+    public float RefreshIntervalSeconds { get; set; } = 2.0f;
+
+    // Appearance
+    public bool ShowHeader { get; set; } = true;
+    public bool ShowJobIcons { get; set; } = true;
+    public bool ShowRankNumbers { get; set; } = true;
+    public bool ShowDamagePercent { get; set; } = true;
+    public bool ShowCritDh { get; set; } = false;
+    public bool RoundDpsToThousands { get; set; } = true;
+    public int MaxCombatants { get; set; } = 8;
+    public float BarHeight { get; set; } = 24f;
+    public float BarSpacing { get; set; } = 3f;
+    public float WindowOpacity { get; set; } = 0.72f;
+    public float BarOpacity { get; set; } = 0.85f;
+
+    [NonSerialized]
+    private IDalamudPluginInterface? pluginInterface;
+
+    public void Initialize(IDalamudPluginInterface pluginInterface)
+    {
+        this.pluginInterface = pluginInterface;
+    }
+
+    public void Save()
+    {
+        this.pluginInterface?.SavePluginConfig(this);
+    }
+}

@@ -1,0 +1,376 @@
+using System;
+using System.Numerics;
+using AetherMeter.Services;
+using Dalamud.Bindings.ImGui;
+using Dalamud.Interface.Windowing;
+
+namespace AetherMeter.Windows;
+
+public sealed class ConfigWindow : Window
+{
+    private readonly Configuration config;
+    private readonly NativeCombatParser nativeParser;
+    private readonly OverlayWebSocketClient wsClient;
+    private readonly Action resetEncounterAction;
+
+    public ConfigWindow(
+        Configuration config,
+        NativeCombatParser nativeParser,
+        OverlayWebSocketClient wsClient,
+        Action resetEncounterAction)
+        : base("AetherMeter Settings###AetherMeterConfig")
+    {
+        this.config = config;
+        this.nativeParser = nativeParser;
+        this.wsClient = wsClient;
+        this.resetEncounterAction = resetEncounterAction;
+
+        this.SizeConstraints = new WindowSizeConstraints
+        {
+            MinimumSize = new Vector2(400, 360),
+            MaximumSize = new Vector2(680, 740),
+        };
+
+        this.Size = new Vector2(460, 440);
+        this.SizeCondition = ImGuiCond.FirstUseEver;
+    }
+
+    public override void Draw()
+    {
+        if (!ImGui.BeginTabBar("AetherMeterConfigTabs"))
+        {
+            return;
+        }
+
+        if (ImGui.BeginTabItem("General"))
+        {
+            DrawGeneralTab();
+            ImGui.EndTabItem();
+        }
+
+        if (ImGui.BeginTabItem("Appearance"))
+        {
+            DrawAppearanceTab();
+            ImGui.EndTabItem();
+        }
+
+        if (ImGui.BeginTabItem("Data Source"))
+        {
+            DrawDataSourceTab();
+            ImGui.EndTabItem();
+        }
+
+        ImGui.EndTabBar();
+    }
+
+    private void DrawGeneralTab()
+    {
+        var changed = false;
+
+        var showMeter = this.config.ShowMeter;
+        if (ImGui.Checkbox("Show DPS Meter", ref showMeter))
+        {
+            this.config.ShowMeter = showMeter;
+            changed = true;
+        }
+
+        var testMode = this.config.TestMode;
+        if (ImGui.Checkbox("Test Mode (Show Sample 8-Player Raid Data)", ref testMode))
+        {
+            this.config.TestMode = testMode;
+            changed = true;
+        }
+
+        ImGui.Separator();
+
+        var lockWindow = this.config.LockWindow;
+        if (ImGui.Checkbox("Lock Window (Click-Through)", ref lockWindow))
+        {
+            this.config.LockWindow = lockWindow;
+            changed = true;
+        }
+
+        var hideOutOfCombat = this.config.HideOutOfCombat;
+        if (ImGui.Checkbox("Hide Out of Combat", ref hideOutOfCombat))
+        {
+            this.config.HideOutOfCombat = hideOutOfCombat;
+            changed = true;
+        }
+
+        var hideInCutscenes = this.config.HideInCutscenes;
+        if (ImGui.Checkbox("Hide During Cutscenes", ref hideInCutscenes))
+        {
+            this.config.HideInCutscenes = hideInCutscenes;
+            changed = true;
+        }
+
+        var anonymize = this.config.AnonymizeNames;
+        if (ImGui.Checkbox("Anonymize Party Member Names", ref anonymize))
+        {
+            this.config.AnonymizeNames = anonymize;
+            changed = true;
+        }
+
+        ImGui.Spacing();
+
+        var refreshInterval = this.config.RefreshIntervalSeconds;
+        if (ImGui.SliderFloat("Refresh Interval", ref refreshInterval, 0.1f, 10.0f, "%.1f sec"))
+        {
+            this.config.RefreshIntervalSeconds = refreshInterval;
+            changed = true;
+        }
+
+        if (ImGui.IsItemHovered())
+        {
+            ImGui.SetTooltip("How often the meter updates displayed DPS and bars. All hits are still recorded in real time.");
+        }
+
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.TextColored(new Vector4(0.70f, 0.76f, 0.86f, 1f), "Slash Commands:");
+        ImGui.BulletText("/am or /aethermeter  - Toggle meter visibility");
+        ImGui.BulletText("/am config           - Open this settings window");
+        ImGui.BulletText("/am test             - Toggle Test Mode");
+        ImGui.BulletText("/am lock             - Toggle click-through lock");
+        ImGui.BulletText("/am reset            - Reset native encounter");
+
+        if (changed)
+        {
+            this.config.Save();
+        }
+    }
+
+    private void DrawAppearanceTab()
+    {
+        var changed = false;
+
+        var showHeader = this.config.ShowHeader;
+        if (ImGui.Checkbox("Show Encounter Header", ref showHeader))
+        {
+            this.config.ShowHeader = showHeader;
+            changed = true;
+        }
+
+        var showIcons = this.config.ShowJobIcons;
+        if (ImGui.Checkbox("Show FFXIV Job Icons", ref showIcons))
+        {
+            this.config.ShowJobIcons = showIcons;
+            changed = true;
+        }
+
+        var showRanks = this.config.ShowRankNumbers;
+        if (ImGui.Checkbox("Show Rank Numbers", ref showRanks))
+        {
+            this.config.ShowRankNumbers = showRanks;
+            changed = true;
+        }
+
+        var showPct = this.config.ShowDamagePercent;
+        if (ImGui.Checkbox("Show Damage %", ref showPct))
+        {
+            this.config.ShowDamagePercent = showPct;
+            changed = true;
+        }
+
+        var showCritDh = this.config.ShowCritDh;
+        if (ImGui.Checkbox("Show Crit% / Direct Hit%", ref showCritDh))
+        {
+            this.config.ShowCritDh = showCritDh;
+            changed = true;
+        }
+
+        var roundToThousands = this.config.RoundDpsToThousands;
+        if (ImGui.Checkbox("Only Update DPS by Thousands (e.g. 31k)", ref roundToThousands))
+        {
+            this.config.RoundDpsToThousands = roundToThousands;
+            changed = true;
+        }
+
+        ImGui.Separator();
+
+        var maxCombatants = this.config.MaxCombatants;
+        if (ImGui.SliderInt("Max Combatants", ref maxCombatants, 1, 24))
+        {
+            this.config.MaxCombatants = maxCombatants;
+            changed = true;
+        }
+
+        var barHeight = this.config.BarHeight;
+        if (ImGui.SliderFloat("Bar Height", ref barHeight, 18f, 40f, "%.0f px"))
+        {
+            this.config.BarHeight = barHeight;
+            changed = true;
+        }
+
+        var barSpacing = this.config.BarSpacing;
+        if (ImGui.SliderFloat("Bar Spacing", ref barSpacing, 0f, 10f, "%.0f px"))
+        {
+            this.config.BarSpacing = barSpacing;
+            changed = true;
+        }
+
+        var windowOpacity = this.config.WindowOpacity;
+        if (ImGui.SliderFloat("Window Opacity", ref windowOpacity, 0.0f, 1.0f, "%.2f"))
+        {
+            this.config.WindowOpacity = windowOpacity;
+            changed = true;
+        }
+
+        var barOpacity = this.config.BarOpacity;
+        if (ImGui.SliderFloat("Bar Opacity", ref barOpacity, 0.2f, 1.0f, "%.2f"))
+        {
+            this.config.BarOpacity = barOpacity;
+            changed = true;
+        }
+
+        if (changed)
+        {
+            this.config.Save();
+        }
+    }
+
+    private void DrawDataSourceTab()
+    {
+        var changed = false;
+
+        ImGui.Text("Combat Data Source:");
+
+        if (ImGui.RadioButton(
+            "Native Standalone (Built-in, no extra plugins needed)",
+            this.config.DataSource == CombatDataSource.NativeStandalone))
+        {
+            this.config.DataSource = CombatDataSource.NativeStandalone;
+            this.wsClient.Stop();
+            changed = true;
+        }
+
+        if (ImGui.RadioButton(
+            "IINACT / ACT OverlayPlugin WebSocket (DoTs, rDPS, full raid parsing)",
+            this.config.DataSource == CombatDataSource.OverlayWebSocket))
+        {
+            this.config.DataSource = CombatDataSource.OverlayWebSocket;
+            if (this.config.AutoConnect)
+            {
+                this.wsClient.Start(this.config.WebSocketUrl);
+            }
+
+            changed = true;
+        }
+
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Spacing();
+
+        if (this.config.DataSource == CombatDataSource.NativeStandalone)
+        {
+            DrawNativeSettings(ref changed);
+        }
+        else
+        {
+            DrawWebSocketSettings(ref changed);
+        }
+
+        if (changed)
+        {
+            this.config.Save();
+        }
+    }
+
+    private void DrawNativeSettings(ref bool changed)
+    {
+        ImGui.Text("Hook Status:");
+        ImGui.SameLine();
+        if (this.nativeParser.IsHookActive)
+        {
+            ImGui.TextColored(new Vector4(0.25f, 0.85f, 0.48f, 1f), "Active");
+        }
+        else
+        {
+            ImGui.TextColored(new Vector4(0.92f, 0.34f, 0.34f, 1f), $"Error ({this.nativeParser.HookError ?? "Unknown"})");
+        }
+
+        var partyOnly = this.config.NativePartyAndSelfOnly;
+        if (ImGui.Checkbox("Track Only Self & Party Members", ref partyOnly))
+        {
+            this.config.NativePartyAndSelfOnly = partyOnly;
+            this.nativeParser.PartyAndSelfOnly = partyOnly;
+            changed = true;
+        }
+
+        var ownDoTsOnly = this.config.NativeOwnDoTsOnly;
+        if (ImGui.Checkbox("Only Track My Own DoTs (Exact, No Splitting)", ref ownDoTsOnly))
+        {
+            this.config.NativeOwnDoTsOnly = ownDoTsOnly;
+            this.nativeParser.OwnDoTsOnly = ownDoTsOnly;
+            changed = true;
+        }
+
+        var resetSec = this.config.NativeResetSeconds;
+        if (ImGui.SliderInt("Auto-Reset After Inactivity", ref resetSec, 5, 120, "%d sec"))
+        {
+            this.config.NativeResetSeconds = resetSec;
+            this.nativeParser.InactivityResetSeconds = resetSec;
+            changed = true;
+        }
+
+        if (ImGui.Button("Reset Encounter Now"))
+        {
+            this.resetEncounterAction();
+        }
+
+        ImGui.Spacing();
+        ImGui.TextWrapped(
+            "Native mode captures direct hits, crits, direct hits, pet/summon damage, and DoT ticks directly from FFXIV with zero external dependencies. " +
+            "Solo DoT ticks are exact; multi-player DoT ticks are split across active debuff appliers (switch to IINACT/ACT mode for FFLogs-style rDPS).");
+    }
+
+    private void DrawWebSocketSettings(ref bool changed)
+    {
+        var statusColor = this.wsClient.State switch
+        {
+            ConnectionState.Connected => new Vector4(0.25f, 0.85f, 0.48f, 1f),
+            ConnectionState.Connecting => new Vector4(0.35f, 0.70f, 0.98f, 1f),
+            ConnectionState.Error => new Vector4(0.92f, 0.34f, 0.34f, 1f),
+            _ => new Vector4(0.70f, 0.70f, 0.75f, 1f),
+        };
+
+        ImGui.Text("Status:");
+        ImGui.SameLine();
+        ImGui.TextColored(statusColor, this.wsClient.State.ToString());
+
+        if (!string.IsNullOrWhiteSpace(this.wsClient.LastError))
+        {
+            ImGui.TextColored(new Vector4(0.92f, 0.45f, 0.45f, 1f), $"Last error: {this.wsClient.LastError}");
+        }
+
+        var url = this.config.WebSocketUrl;
+        if (ImGui.InputText("WebSocket URL", ref url, 256))
+        {
+            this.config.WebSocketUrl = url;
+            changed = true;
+        }
+
+        var autoConnect = this.config.AutoConnect;
+        if (ImGui.Checkbox("Auto-connect on plugin load", ref autoConnect))
+        {
+            this.config.AutoConnect = autoConnect;
+            changed = true;
+        }
+
+        if (ImGui.Button("Connect / Reconnect"))
+        {
+            this.config.Save();
+            this.wsClient.Start(this.config.WebSocketUrl);
+        }
+
+        ImGui.SameLine();
+
+        if (ImGui.Button("Disconnect"))
+        {
+            this.wsClient.Stop();
+        }
+
+        ImGui.Spacing();
+        ImGui.TextWrapped("Default endpoint for IINACT and ACT OverlayPlugin WSServer is ws://127.0.0.1:10501/ws.");
+    }
+}

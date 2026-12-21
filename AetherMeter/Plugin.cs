@@ -1,0 +1,154 @@
+using System;
+using AetherMeter.Services;
+using AetherMeter.Windows;
+using Dalamud.Game.Command;
+using Dalamud.Interface.Windowing;
+using Dalamud.Plugin;
+using Dalamud.Plugin.Services;
+
+namespace AetherMeter;
+
+public sealed class Plugin : IDalamudPlugin
+{
+    private const string PrimaryCommand = "/aethermeter";
+    private const string ShortCommand = "/am";
+
+    private readonly IDalamudPluginInterface pluginInterface;
+    private readonly ICommandManager commandManager;
+    private readonly Configuration configuration;
+    private readonly NativeCombatParser nativeParser;
+    private readonly OverlayWebSocketClient wsClient;
+    private readonly WindowSystem windowSystem = new("AetherMeter");
+    private readonly MeterWindow meterWindow;
+    private readonly ConfigWindow configWindow;
+
+    public Plugin(
+        IDalamudPluginInterface pluginInterface,
+        ICommandManager commandManager,
+        ICondition condition,
+        ITextureProvider textureProvider,
+        IGameInteropProvider gameInteropProvider,
+        IObjectTable objectTable,
+        IPartyList partyList,
+        IDataManager dataManager,
+        IPluginLog log)
+    {
+        this.pluginInterface = pluginInterface;
+        this.commandManager = commandManager;
+
+        this.configuration = this.pluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
+        if (this.configuration.Version < 2)
+        {
+            this.configuration.Version = 2;
+            this.configuration.DataSource = CombatDataSource.NativeStandalone;
+            this.configuration.TestMode = false;
+            this.configuration.Initialize(this.pluginInterface);
+            this.configuration.Save();
+        }
+        else
+        {
+            this.configuration.Initialize(this.pluginInterface);
+        }
+
+        this.nativeParser = new NativeCombatParser(gameInteropProvider, objectTable, partyList, dataManager, log)
+        {
+            PartyAndSelfOnly = this.configuration.NativePartyAndSelfOnly,
+            OwnDoTsOnly = this.configuration.NativeOwnDoTsOnly,
+            InactivityResetSeconds = this.configuration.NativeResetSeconds,
+        };
+
+        this.wsClient = new OverlayWebSocketClient(log);
+        if (this.configuration.DataSource == CombatDataSource.OverlayWebSocket && this.configuration.AutoConnect)
+        {
+            this.wsClient.Start(this.configuration.WebSocketUrl);
+        }
+
+        this.configWindow = new ConfigWindow(this.configuration, this.nativeParser, this.wsClient, ResetEncounter);
+        this.meterWindow = new MeterWindow(
+            this.configuration,
+            this.nativeParser,
+            this.wsClient,
+            condition,
+            textureProvider,
+            () => this.configWindow.IsOpen = true);
+
+        this.meterWindow.IsOpen = true;
+
+        this.windowSystem.AddWindow(this.meterWindow);
+        this.windowSystem.AddWindow(this.configWindow);
+
+        var commandInfo = new CommandInfo(OnCommand)
+        {
+            HelpMessage = "Toggle AetherMeter. Subcommands: config, test, lock, reset",
+        };
+
+        this.commandManager.AddHandler(PrimaryCommand, commandInfo);
+        this.commandManager.AddHandler(ShortCommand, commandInfo);
+
+        this.pluginInterface.UiBuilder.Draw += this.windowSystem.Draw;
+        this.pluginInterface.UiBuilder.OpenConfigUi += ToggleConfigUi;
+        this.pluginInterface.UiBuilder.OpenMainUi += ToggleMeter;
+    }
+
+    private void OnCommand(string command, string args)
+    {
+        var arg = args.Trim().ToLowerInvariant();
+        switch (arg)
+        {
+            case "config":
+            case "settings":
+            case "cfg":
+                ToggleConfigUi();
+                break;
+
+            case "test":
+                this.configuration.TestMode = !this.configuration.TestMode;
+                this.configuration.Save();
+                break;
+
+            case "lock":
+                this.configuration.LockWindow = !this.configuration.LockWindow;
+                this.configuration.Save();
+                break;
+
+            case "reset":
+                ResetEncounter();
+                break;
+
+            default:
+                ToggleMeter();
+                break;
+        }
+    }
+
+    private void ResetEncounter()
+    {
+        this.nativeParser.ResetEncounter();
+        this.meterWindow.InvalidateCache();
+    }
+
+    private void ToggleMeter()
+    {
+        this.configuration.ShowMeter = !this.configuration.ShowMeter;
+        this.configuration.Save();
+    }
+
+    private void ToggleConfigUi()
+    {
+        this.configWindow.Toggle();
+    }
+
+    public void Dispose()
+    {
+        this.pluginInterface.UiBuilder.Draw -= this.windowSystem.Draw;
+        this.pluginInterface.UiBuilder.OpenConfigUi -= ToggleConfigUi;
+        this.pluginInterface.UiBuilder.OpenMainUi -= ToggleMeter;
+
+        this.commandManager.RemoveHandler(PrimaryCommand);
+        this.commandManager.RemoveHandler(ShortCommand);
+
+        this.windowSystem.RemoveAllWindows();
+        this.nativeParser.Dispose();
+        this.wsClient.Dispose();
+    }
+}

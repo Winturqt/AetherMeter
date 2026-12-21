@@ -1,0 +1,20 @@
+# Build artifacts
+bin/
+obj/
+*.user
+*.suo
+*.sln.docstates
+
+# Visual Studio / Rider / VS Code
+.vs/
+.idea/
+.vscode/
+
+# NuGet / Packages
+*.nupkg
+*.snupkg
+packages/
+
+# OS files
+.DS_Store
+Thumbs.db

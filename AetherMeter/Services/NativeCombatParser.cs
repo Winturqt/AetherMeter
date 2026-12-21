@@ -1,0 +1,602 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using AetherMeter.Data;
+using Dalamud.Game.ClientState.Objects.SubKinds;
+using Dalamud.Game.ClientState.Objects.Types;
+using Dalamud.Hooking;
+using Dalamud.Plugin.Services;
+using FFXIVClientStructs.FFXIV.Client.Game.Character;
+using FFXIVClientStructs.FFXIV.Client.Game.Object;
+using FFXIVClientStructs.FFXIV.Client.Network;
+using Lumina.Excel;
+using LuminaAction = Lumina.Excel.Sheets.Action;
+
+namespace AetherMeter.Services;
+
+public sealed unsafe class NativeCombatParser : IDisposable
+{
+    private const byte EffectTypeDamage = 3;
+    private const byte EffectTypeBlockedDamage = 5;
+    private const byte EffectTypeParriedDamage = 6;
+    private const byte FlagCrit = 0x20;
+    private const byte FlagDirectHit = 0x40;
+    private const byte FlagLargeDamage = 0x40;
+    private const uint ActorControlCategoryDoT = 0x605;
+    private const uint ActorControlCategoryLegacyDoT = 0x17;
+    private const uint ActorControlDoTDamageType = 3;
+    private const uint InvalidEntityId = 0xE0000000;
+
+    private delegate void ReceiveActionEffectDelegate(
+        uint casterEntityId,
+        Character* casterPtr,
+        Vector3* targetPos,
+        ActionEffectHandler.Header* header,
+        ActionEffectHandler.TargetEffects* effects,
+        GameObjectId* targetEntityIds);
+
+    private delegate void HandleActorControlPacketDelegate(
+        uint entityId,
+        uint category,
+        uint arg1,
+        uint arg2,
+        uint arg3,
+        uint arg4,
+        uint arg5,
+        uint arg6,
+        uint arg7,
+        uint arg8,
+        GameObjectId targetId,
+        bool isRecorded);
+
+    private readonly IObjectTable objectTable;
+    private readonly IPartyList partyList;
+    private readonly IPluginLog log;
+    private readonly ExcelSheet<LuminaAction>? actionSheet;
+    private readonly Hook<ReceiveActionEffectDelegate>? receiveHook;
+    private readonly Hook<HandleActorControlPacketDelegate>? actorControlHook;
+    private readonly object sync = new();
+
+    private readonly Dictionary<uint, MutableCombatant> combatants = new();
+    private DateTimeOffset? encounterStart;
+    private DateTimeOffset? lastDamageTime;
+    private string encounterTitle = "Encounter";
+
+    public bool IsHookActive => this.receiveHook is { IsEnabled: true };
+    public string? HookError { get; private set; }
+    public bool PartyAndSelfOnly { get; set; } = true;
+    public bool OwnDoTsOnly { get; set; } = true;
+    public int InactivityResetSeconds { get; set; } = 30;
+    public DateTimeOffset LastLocalPlayerDamageAt { get; private set; } = DateTimeOffset.MinValue;
+
+    public NativeCombatParser(
+        IGameInteropProvider gameInteropProvider,
+        IObjectTable objectTable,
+        IPartyList partyList,
+        IDataManager dataManager,
+        IPluginLog log)
+    {
+        this.objectTable = objectTable;
+        this.partyList = partyList;
+        this.log = log;
+        this.actionSheet = dataManager.GetExcelSheet<LuminaAction>();
+
+        try
+        {
+            var address = ActionEffectHandler.Addresses.Receive.Value;
+            this.receiveHook = gameInteropProvider.HookFromAddress<ReceiveActionEffectDelegate>(
+                (nint)address,
+                OnReceiveActionEffect);
+            this.receiveHook.Enable();
+            this.log.Information($"NativeCombatParser hooked ActionEffectHandler.Receive at 0x{address:X}");
+
+            var actorControlAddress = PacketDispatcher.Addresses.HandleActorControlPacket.Value;
+            this.actorControlHook = gameInteropProvider.HookFromAddress<HandleActorControlPacketDelegate>(
+                (nint)actorControlAddress,
+                OnHandleActorControlPacket);
+            this.actorControlHook.Enable();
+            this.log.Information($"NativeCombatParser hooked PacketDispatcher.HandleActorControlPacket at 0x{actorControlAddress:X}");
+        }
+        catch (Exception ex)
+        {
+            this.HookError = ex.Message;
+            this.log.Error(ex, "Failed to initialize NativeCombatParser hooks");
+        }
+    }
+
+    public void ResetEncounter()
+    {
+        lock (this.sync)
+        {
+            this.combatants.Clear();
+            this.encounterStart = null;
+            this.lastDamageTime = null;
+            this.encounterTitle = "Encounter";
+        }
+    }
+
+    public EncounterData? GetSnapshot()
+    {
+        lock (this.sync)
+        {
+            if (this.encounterStart == null || this.combatants.Count == 0)
+            {
+                return null;
+            }
+
+            var now = DateTimeOffset.UtcNow;
+            var lastHit = this.lastDamageTime ?? now;
+            var isActive = (now - lastHit).TotalSeconds <= Math.Max(5, this.InactivityResetSeconds);
+
+            var endRef = isActive ? now : lastHit;
+            var elapsedSeconds = Math.Max(1d, (endRef - this.encounterStart.Value).TotalSeconds);
+            var durationSpan = TimeSpan.FromSeconds(elapsedSeconds);
+            var durationText = $"{(int)durationSpan.TotalMinutes:00}:{durationSpan.Seconds:00}";
+
+            long totalDamage = 0;
+            foreach (var c in this.combatants.Values)
+            {
+                totalDamage += c.Damage;
+            }
+
+            var list = new List<CombatantData>(this.combatants.Count);
+            foreach (var c in this.combatants.Values)
+            {
+                var dps = c.Damage / elapsedSeconds;
+                var dmgPct = totalDamage > 0 ? (c.Damage * 100d) / totalDamage : 0d;
+                var critPct = c.Hits > 0 ? (c.Crits * 100d) / c.Hits : 0d;
+                var dhPct = c.Hits > 0 ? (c.DirectHits * 100d) / c.Hits : 0d;
+                var cdhPct = c.Hits > 0 ? (c.CritDirectHits * 100d) / c.Hits : 0d;
+                var maxHitText = c.MaxHitDamage > 0
+                    ? $"{c.MaxHitAction}-{c.MaxHitDamage:N0}"
+                    : string.Empty;
+
+                list.Add(new CombatantData(
+                    Name: c.IsSelf ? "YOU" : c.Name,
+                    Job: c.Job,
+                    Dps: dps,
+                    Damage: c.Damage,
+                    DamagePercent: dmgPct,
+                    CritPercent: critPct,
+                    DirectHitPercent: dhPct,
+                    CritDirectHitPercent: cdhPct,
+                    MaxHit: maxHitText,
+                    Deaths: 0,
+                    IsSelf: c.IsSelf));
+            }
+
+            list.Sort((a, b) => b.Dps.CompareTo(a.Dps));
+
+            return new EncounterData(
+                Title: this.encounterTitle,
+                Duration: durationText,
+                DurationSeconds: (int)elapsedSeconds,
+                EncounterDps: totalDamage / elapsedSeconds,
+                TotalDamage: totalDamage,
+                IsActive: isActive,
+                Combatants: list,
+                UpdatedAt: now);
+        }
+    }
+
+    private void OnReceiveActionEffect(
+        uint casterEntityId,
+        Character* casterPtr,
+        Vector3* targetPos,
+        ActionEffectHandler.Header* header,
+        ActionEffectHandler.TargetEffects* effects,
+        GameObjectId* targetEntityIds)
+    {
+        try
+        {
+            if (header != null && effects != null && targetEntityIds != null && header->NumTargets > 0)
+            {
+                ProcessActionEffect(casterEntityId, header, effects, targetEntityIds);
+            }
+        }
+        catch (Exception ex)
+        {
+            this.log.Debug($"NativeCombatParser error: {ex.Message}");
+        }
+
+        this.receiveHook!.Original(casterEntityId, casterPtr, targetPos, header, effects, targetEntityIds);
+    }
+
+    private void OnHandleActorControlPacket(
+        uint entityId,
+        uint category,
+        uint arg1,
+        uint arg2,
+        uint arg3,
+        uint arg4,
+        uint arg5,
+        uint arg6,
+        uint arg7,
+        uint arg8,
+        GameObjectId targetId,
+        bool isRecorded)
+    {
+        try
+        {
+            if (category == ActorControlCategoryDoT && arg2 > 0)
+            {
+                // Category 0x605: arg1 = statusId (0 if combined), arg2 = damage amount, arg3 = sourceEntityId.
+                ProcessDoTTick(entityId, arg1, arg2, arg3);
+            }
+            else if (category == ActorControlCategoryLegacyDoT && arg2 == ActorControlDoTDamageType && arg3 > 0)
+            {
+                ProcessDoTTick(entityId, arg1, arg3, arg4);
+            }
+        }
+        catch (Exception ex)
+        {
+            this.log.Debug($"NativeCombatParser DoT hook error: {ex.Message}");
+        }
+
+        this.actorControlHook!.Original(entityId, category, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, targetId, isRecorded);
+    }
+
+    private void ProcessDoTTick(uint targetEntityId, uint statusId, uint damageAmount, uint sourceEntityId)
+    {
+        var targetObj = this.objectTable.SearchByEntityId(targetEntityId);
+        // Only count DoT ticks dealt to non-player targets (enemies / striking dummies).
+        if (targetObj is not IBattleChara targetChara || targetObj is IPlayerCharacter)
+        {
+            return;
+        }
+
+        var targetName = !string.IsNullOrWhiteSpace(targetChara.Name.TextValue)
+            ? targetChara.Name.TextValue
+            : null;
+
+        // 1. Direct source attribution (e.g., local player DoT ticks and ground AoEs).
+        if (sourceEntityId != 0 && sourceEntityId != InvalidEntityId)
+        {
+            var player = ResolveTrackedPlayer(sourceEntityId);
+            if (player != null)
+            {
+                if (this.OwnDoTsOnly)
+                {
+                    var self = this.objectTable.LocalPlayer;
+                    if (self == null || player.EntityId != self.EntityId)
+                    {
+                        return;
+                    }
+                }
+
+                RecordDamage(player, damageAmount, 1, 0, 0, 0, damageAmount, "DoT", targetName);
+                return;
+            }
+        }
+
+        if (this.OwnDoTsOnly)
+        {
+            return;
+        }
+
+        // 2. Combined DoT tick: check active detrimental statuses on the target.
+        var weights = new Dictionary<uint, (IPlayerCharacter Player, int Count)>();
+        var totalWeight = 0;
+
+        foreach (var status in targetChara.StatusList)
+        {
+            if (status.StatusId == 0 || status.SourceId == 0 || status.SourceId == InvalidEntityId)
+            {
+                continue;
+            }
+
+            if (statusId != 0 && status.StatusId != statusId)
+            {
+                continue;
+            }
+
+            var player = ResolveTrackedPlayer(status.SourceId);
+            if (player == null)
+            {
+                continue;
+            }
+
+            if (weights.TryGetValue(player.EntityId, out var existing))
+            {
+                weights[player.EntityId] = (existing.Player, existing.Count + 1);
+            }
+            else
+            {
+                weights[player.EntityId] = (player, 1);
+            }
+
+            totalWeight++;
+        }
+
+        if (totalWeight > 0)
+        {
+            foreach (var (_, (player, count)) in weights)
+            {
+                var share = (long)Math.Round(damageAmount * (count / (double)totalWeight));
+                if (share > 0)
+                {
+                    RecordDamage(player, share, 1, 0, 0, 0, 0, string.Empty, targetName);
+                }
+            }
+
+            return;
+        }
+
+        // 3. Fallback when solo (e.g., DoT ticked on the exact frame it expired): credit local player if targeting it or sole active combatant.
+        var localPlayer = this.objectTable.LocalPlayer;
+        if (localPlayer != null)
+        {
+            var isTargeting = localPlayer.TargetObjectId == targetChara.GameObjectId;
+            lock (this.sync)
+            {
+                if (isTargeting || (this.combatants.Count == 1 && this.combatants.ContainsKey(localPlayer.EntityId)))
+                {
+                    RecordDamageLocked(localPlayer, damageAmount, 1, 0, 0, 0, 0, string.Empty, targetName);
+                }
+            }
+        }
+    }
+
+    private IPlayerCharacter? ResolveTrackedPlayer(uint entityId)
+    {
+        var obj = this.objectTable.SearchByEntityId(entityId);
+        if (obj == null)
+        {
+            return null;
+        }
+
+        if (obj is IBattleNpc npc && npc.OwnerId != 0 && npc.OwnerId != InvalidEntityId)
+        {
+            obj = this.objectTable.SearchByEntityId(npc.OwnerId);
+        }
+
+        if (obj is not IPlayerCharacter player)
+        {
+            return null;
+        }
+
+        var localPlayer = this.objectTable.LocalPlayer;
+        var isSelf = localPlayer != null && player.EntityId == localPlayer.EntityId;
+        if (this.PartyAndSelfOnly && !isSelf && !IsInParty(player.EntityId))
+        {
+            return null;
+        }
+
+        return player;
+    }
+
+    private void ProcessActionEffect(
+        uint casterEntityId,
+        ActionEffectHandler.Header* header,
+        ActionEffectHandler.TargetEffects* effects,
+        GameObjectId* targetEntityIds)
+    {
+        var casterObj = this.objectTable.SearchByEntityId(casterEntityId);
+        if (casterObj == null)
+        {
+            return;
+        }
+
+        // Attribute pet / summon / turret damage back to its owner player.
+        if (casterObj is IBattleNpc npc && npc.OwnerId != 0 && npc.OwnerId != InvalidEntityId)
+        {
+            casterObj = this.objectTable.SearchByEntityId(npc.OwnerId);
+        }
+
+        if (casterObj is not IPlayerCharacter player)
+        {
+            return;
+        }
+
+        var localPlayer = this.objectTable.LocalPlayer;
+        var isSelf = localPlayer != null && player.EntityId == localPlayer.EntityId;
+
+        if (this.PartyAndSelfOnly && !isSelf && !IsInParty(player.EntityId))
+        {
+            return;
+        }
+
+        var numTargets = header->NumTargets;
+        var actionId = header->ActionId;
+        var actionName = ResolveActionName(actionId);
+
+        long hitTotalDamage = 0;
+        int hitCount = 0;
+        int critCount = 0;
+        int dhCount = 0;
+        int cdhCount = 0;
+        long maxSingleHit = 0;
+        string? firstTargetName = null;
+
+        for (var t = 0; t < numTargets; t++)
+        {
+            var targetId = targetEntityIds[t].ObjectId;
+            // Ignore self-damage / friendly hits.
+            if (targetId == player.EntityId)
+            {
+                continue;
+            }
+
+            var targetEffects = effects[t].Effects;
+            for (var e = 0; e < 8; e++)
+            {
+                var eff = targetEffects[e];
+                if (eff.Type is not (EffectTypeDamage or EffectTypeBlockedDamage or EffectTypeParriedDamage))
+                {
+                    continue;
+                }
+
+                long damage = eff.Value;
+                if ((eff.Param4 & FlagLargeDamage) != 0)
+                {
+                    damage += (long)eff.Param3 << 16;
+                }
+
+                if (damage <= 0)
+                {
+                    continue;
+                }
+
+                var isCrit = (eff.Param0 & FlagCrit) != 0;
+                var isDh = (eff.Param0 & FlagDirectHit) != 0;
+
+                hitTotalDamage += damage;
+                hitCount++;
+                if (isCrit) critCount++;
+                if (isDh) dhCount++;
+                if (isCrit && isDh) cdhCount++;
+                if (damage > maxSingleHit) maxSingleHit = damage;
+
+                if (firstTargetName == null)
+                {
+                    var targetObj = this.objectTable.SearchByEntityId(targetId);
+                    if (targetObj != null && !string.IsNullOrWhiteSpace(targetObj.Name.TextValue))
+                    {
+                        firstTargetName = targetObj.Name.TextValue;
+                    }
+                }
+            }
+        }
+
+        if (hitTotalDamage <= 0)
+        {
+            return;
+        }
+
+        RecordDamage(player, hitTotalDamage, hitCount, critCount, dhCount, cdhCount, maxSingleHit, actionName, firstTargetName);
+    }
+
+    private void RecordDamage(
+        IPlayerCharacter player,
+        long damage,
+        int hitCount,
+        int critCount,
+        int dhCount,
+        int cdhCount,
+        long maxSingleHit,
+        string actionName,
+        string? targetName)
+    {
+        lock (this.sync)
+        {
+            RecordDamageLocked(player, damage, hitCount, critCount, dhCount, cdhCount, maxSingleHit, actionName, targetName);
+        }
+    }
+
+    private void RecordDamageLocked(
+        IPlayerCharacter player,
+        long damage,
+        int hitCount,
+        int critCount,
+        int dhCount,
+        int cdhCount,
+        long maxSingleHit,
+        string actionName,
+        string? targetName)
+    {
+        var localPlayer = this.objectTable.LocalPlayer;
+        var isSelf = localPlayer != null && player.EntityId == localPlayer.EntityId;
+        var jobAbbrev = player.ClassJob.ValueNullable?.Abbreviation.ExtractText() ?? string.Empty;
+        var playerName = player.Name.TextValue;
+        var now = DateTimeOffset.UtcNow;
+
+        if (this.lastDamageTime != null &&
+            (now - this.lastDamageTime.Value).TotalSeconds > Math.Max(5, this.InactivityResetSeconds))
+        {
+            this.combatants.Clear();
+            this.encounterStart = null;
+            this.encounterTitle = "Encounter";
+        }
+
+        this.encounterStart ??= now;
+        this.lastDamageTime = now;
+
+        if (isSelf)
+        {
+            this.LastLocalPlayerDamageAt = now;
+        }
+
+        if (targetName != null && this.encounterTitle == "Encounter")
+        {
+            this.encounterTitle = targetName;
+        }
+
+        if (!this.combatants.TryGetValue(player.EntityId, out var entry))
+        {
+            entry = new MutableCombatant
+            {
+                Name = playerName,
+                Job = jobAbbrev,
+                IsSelf = isSelf,
+            };
+            this.combatants[player.EntityId] = entry;
+        }
+        else
+        {
+            entry.Name = playerName;
+            if (!string.IsNullOrWhiteSpace(jobAbbrev))
+            {
+                entry.Job = jobAbbrev;
+            }
+        }
+
+        entry.Damage += damage;
+        entry.Hits += hitCount;
+        entry.Crits += critCount;
+        entry.DirectHits += dhCount;
+        entry.CritDirectHits += cdhCount;
+
+        if (maxSingleHit > entry.MaxHitDamage && !string.IsNullOrWhiteSpace(actionName))
+        {
+            entry.MaxHitDamage = maxSingleHit;
+            entry.MaxHitAction = actionName;
+        }
+    }
+
+    private bool IsInParty(uint entityId)
+    {
+        foreach (var member in this.partyList)
+        {
+            if (member.EntityId == entityId)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private string ResolveActionName(uint actionId)
+    {
+        if (this.actionSheet != null && this.actionSheet.TryGetRow(actionId, out var row))
+        {
+            var name = row.Name.ExtractText();
+            if (!string.IsNullOrWhiteSpace(name))
+            {
+                return name;
+            }
+        }
+
+        return $"Action #{actionId}";
+    }
+
+    public void Dispose()
+    {
+        this.receiveHook?.Dispose();
+        this.actorControlHook?.Dispose();
+    }
+
+    private sealed class MutableCombatant
+    {
+        public string Name { get; set; } = string.Empty;
+        public string Job { get; set; } = string.Empty;
+        public bool IsSelf { get; set; }
+        public long Damage { get; set; }
+        public int Hits { get; set; }
+        public int Crits { get; set; }
+        public int DirectHits { get; set; }
+        public int CritDirectHits { get; set; }
+        public long MaxHitDamage { get; set; }
+        public string MaxHitAction { get; set; } = string.Empty;
+    }
+}

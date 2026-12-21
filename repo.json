@@ -1,0 +1,23 @@
+[
+  {
+    "Author": "Wintur",
+    "Name": "AetherMeter",
+    "InternalName": "AetherMeter",
+    "AssemblyVersion": "0.1.0.0",
+    "Description": "A lightweight native Dalamud DPS meter with job-colored bars, native FFXIV job icons, configurable refresh rate, native DoT tracking, and IINACT / ACT OverlayPlugin WebSocket support.",
+    "ApplicableVersion": "any",
+    "RepoUrl": "https://github.com/Winturqt/AetherMeter",
+    "DalamudApiLevel": 15,
+    "Punchline": "Clean, modern minimal DPS meter for FFXIV.",
+    "Tags": [
+      "dps",
+      "meter",
+      "overlay",
+      "combat",
+      "iinact"
+    ],
+    "IconUrl": "https://raw.githubusercontent.com/Winturqt/AetherMeter/main/images/icon.png",
+    "DownloadLinkInstall": "https://github.com/Winturqt/AetherMeter/releases/latest/download/latest.zip",
+    "DownloadLinkUpdate": "https://github.com/Winturqt/AetherMeter/releases/latest/download/latest.zip"
+  }
+]
