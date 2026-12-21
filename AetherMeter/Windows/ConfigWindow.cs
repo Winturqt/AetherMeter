@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Numerics;
 using AetherMeter.Services;
 using Dalamud.Bindings.ImGui;
@@ -221,6 +222,61 @@ public sealed class ConfigWindow : Window
 
                 ImGui.EndCombo();
             }
+
+            var useCustom = this.config.UseCustomSprites;
+            if (ImGui.Checkbox("Allow Custom Sprite Overrides", ref useCustom))
+            {
+                this.config.UseCustomSprites = useCustom;
+                this.jobSpriteManager.UseCustomOverrides = useCustom;
+                if (useCustom)
+                {
+                    this.jobSpriteManager.ReloadCustomSprites(this.config.CustomSpritesPath);
+                }
+
+                changed = true;
+            }
+
+            if (this.config.UseCustomSprites)
+            {
+                var displayPath = this.jobSpriteManager.ResolveCustomFolder(this.config.CustomSpritesPath);
+                var editedPath = displayPath;
+                if (ImGui.InputText("Custom Folder", ref editedPath, 512))
+                {
+                    this.config.CustomSpritesPath = string.Equals(editedPath.Trim(), this.jobSpriteManager.DefaultCustomFolder, StringComparison.OrdinalIgnoreCase)
+                        ? string.Empty
+                        : editedPath;
+                    changed = true;
+                }
+
+                if (ImGui.Button("Open Custom Folder"))
+                {
+                    try
+                    {
+                        this.jobSpriteManager.EnsureCustomFolderWithGuide(this.config.CustomSpritesPath);
+                        var folderToOpen = this.jobSpriteManager.ResolveCustomFolder(this.config.CustomSpritesPath);
+                        Process.Start(new ProcessStartInfo
+                        {
+                            FileName = folderToOpen,
+                            UseShellExecute = true,
+                        });
+                    }
+                    catch
+                    {
+                        // Ignore shell open failures.
+                    }
+                }
+
+                ImGui.SameLine();
+                if (ImGui.Button("Reload Sprites"))
+                {
+                    this.jobSpriteManager.ReloadCustomSprites(this.config.CustomSpritesPath);
+                }
+
+                ImGui.SameLine();
+                ImGui.TextColored(
+                    new Vector4(0.70f, 0.76f, 0.86f, 0.90f),
+                    $"({this.jobSpriteManager.CustomOverrideCount} custom)");
+            }
         }
 
         ImGui.Separator();
@@ -408,6 +464,35 @@ public sealed class ConfigWindow : Window
         }
 
         ImGui.Spacing();
-        ImGui.TextWrapped("Default endpoint for IINACT and ACT OverlayPlugin WSServer is ws://127.0.0.1:10501/ws.");
+        ImGui.Separator();
+        ImGui.Spacing();
+        ImGui.TextWrapped(
+            "Requires IINACT (or ACT + OverlayPlugin WSServer) running on ws://127.0.0.1:10501/ws. " +
+            "To install IINACT in Dalamud, add this Custom Plugin Repository under /xlsettings -> Experimental:");
+
+        const string iinactRepoUrl = "https://raw.githubusercontent.com/marzent/IINACT/main/repo.json";
+        ImGui.TextColored(new Vector4(0.45f, 0.78f, 1.0f, 1f), iinactRepoUrl);
+
+        if (ImGui.Button("Copy IINACT Repo URL"))
+        {
+            ImGui.SetClipboardText(iinactRepoUrl);
+        }
+
+        ImGui.SameLine();
+        if (ImGui.Button("Open IINACT GitHub"))
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "https://github.com/marzent/IINACT",
+                    UseShellExecute = true,
+                });
+            }
+            catch
+            {
+                // Ignore browser open failures.
+            }
+        }
     }
 }

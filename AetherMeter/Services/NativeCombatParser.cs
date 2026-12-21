@@ -68,6 +68,7 @@ public sealed unsafe class NativeCombatParser : IDisposable
     public bool OwnDoTsOnly { get; set; } = true;
     public int InactivityResetSeconds { get; set; } = 30;
     public DateTimeOffset LastLocalPlayerDamageAt { get; private set; } = DateTimeOffset.MinValue;
+    public DateTimeOffset LastLocalPlayerActionAt { get; private set; } = DateTimeOffset.MinValue;
     public DateTimeOffset LastLocalPlayerCdhAt { get; private set; } = DateTimeOffset.MinValue;
 
     public NativeCombatParser(
@@ -462,6 +463,11 @@ public sealed unsafe class NativeCombatParser : IDisposable
         if (hitTotalDamage <= 0)
         {
             return;
+        }
+
+        if (isSelf)
+        {
+            this.LastLocalPlayerActionAt = DateTimeOffset.UtcNow;
         }
 
         RecordDamage(player, hitTotalDamage, hitCount, critCount, dhCount, cdhCount, maxSingleHit, actionName, firstTargetName);

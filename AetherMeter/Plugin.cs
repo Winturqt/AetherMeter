@@ -64,7 +64,14 @@ public sealed class Plugin : IDalamudPlugin
             this.wsClient.Start(this.configuration.WebSocketUrl);
         }
 
-        this.jobSpriteManager = new JobSpriteManager(textureProvider);
+        this.jobSpriteManager = new JobSpriteManager(textureProvider, log, this.pluginInterface.ConfigDirectory.FullName)
+        {
+            UseCustomOverrides = this.configuration.UseCustomSprites,
+        };
+        if (this.configuration.UseCustomSprites)
+        {
+            this.jobSpriteManager.ReloadCustomSprites(this.configuration.CustomSpritesPath);
+        }
 
         this.configWindow = new ConfigWindow(this.configuration, this.nativeParser, this.wsClient, this.jobSpriteManager, ResetEncounter);
         this.meterWindow = new MeterWindow(

@@ -41,6 +41,8 @@ public sealed class Configuration : IPluginConfiguration
     public bool ShowCritDh { get; set; } = false;
     public bool RoundDpsToThousands { get; set; } = true;
     public bool ShowJobAnimations { get; set; } = true;
+    public bool UseCustomSprites { get; set; } = true;
+    public string CustomSpritesPath { get; set; } = string.Empty;
     public string TestModePreviewJob { get; set; } = "PLD";
     public int MaxCombatants { get; set; } = 8;
     public float BarHeight { get; set; } = 24f;

@@ -26,10 +26,7 @@ public sealed class MeterWindow : Window
     private DateTimeOffset lastSeenLocalDamageAt = DateTimeOffset.MinValue;
     private DateTimeOffset lastSeenLocalCdhAt = DateTimeOffset.MinValue;
     private CombatDataSource lastDataSource;
-    private double? lastSelfDps;
     private double? lastSelfCdhPct;
-    private JobAnimState jobAnimState = JobAnimState.Idle;
-    private DateTimeOffset jobAnimUpdatedAt = DateTimeOffset.MinValue;
     private DateTimeOffset cdhBurstUntil = DateTimeOffset.MinValue;
     private float smoothedSelfRatio = 1f;
 
@@ -117,9 +114,7 @@ public sealed class MeterWindow : Window
     {
         this.cachedEncounter = null;
         this.lastRefresh = DateTimeOffset.MinValue;
-        this.lastSelfDps = null;
         this.lastSelfCdhPct = null;
-        this.jobAnimState = JobAnimState.Idle;
         this.cdhBurstUntil = DateTimeOffset.MinValue;
     }
 
@@ -353,9 +348,7 @@ public sealed class MeterWindow : Window
     {
         if (encounter == null)
         {
-            this.lastSelfDps = null;
             this.lastSelfCdhPct = null;
-            this.jobAnimState = JobAnimState.Idle;
             return;
         }
 
@@ -383,27 +376,6 @@ public sealed class MeterWindow : Window
         }
 
         this.lastSelfCdhPct = self.CritDirectHitPercent;
-
-        if (this.lastSelfDps == null)
-        {
-            if (self.Dps > 0d)
-            {
-                this.jobAnimState = JobAnimState.Attack;
-                this.jobAnimUpdatedAt = now;
-            }
-        }
-        else if (self.Dps > this.lastSelfDps.Value + 1d)
-        {
-            this.jobAnimState = JobAnimState.Attack;
-            this.jobAnimUpdatedAt = now;
-        }
-        else if (self.Dps < this.lastSelfDps.Value - 1d)
-        {
-            this.jobAnimState = JobAnimState.Defend;
-            this.jobAnimUpdatedAt = now;
-        }
-
-        this.lastSelfDps = self.Dps;
     }
 
     private JobAnimState GetCurrentJobAnimState()
@@ -423,13 +395,24 @@ public sealed class MeterWindow : Window
             return JobAnimState.CdhBurst;
         }
 
-        var holdDuration = Math.Max(4.0, this.config.RefreshIntervalSeconds + 2.0);
-        if ((now - this.jobAnimUpdatedAt).TotalSeconds > holdDuration)
+        var lastAction = this.nativeParser.LastLocalPlayerActionAt;
+        if (lastAction == DateTimeOffset.MinValue)
         {
-            return JobAnimState.Idle;
+            return this.condition[ConditionFlag.InCombat] ? JobAnimState.Defend : JobAnimState.Idle;
         }
 
-        return this.jobAnimState;
+        var secondsSinceAction = (now - lastAction).TotalSeconds;
+        if (secondsSinceAction < 7.0d)
+        {
+            return JobAnimState.Attack;
+        }
+
+        if (this.condition[ConditionFlag.InCombat] || (this.cachedEncounter is { IsActive: true }))
+        {
+            return JobAnimState.Defend;
+        }
+
+        return JobAnimState.Idle;
     }
 
     private void DrawJobSprite(ImDrawListPtr drawList, JobSpriteSet spriteSet, Vector2 barPos, Vector2 barMax, float fillRightX, float minX, float maxRightX)

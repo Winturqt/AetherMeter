@@ -3,7 +3,7 @@
     "Author": "Wintur",
     "Name": "AetherMeter",
     "InternalName": "AetherMeter",
-    "AssemblyVersion": "0.2.0.0",
+    "AssemblyVersion": "0.2.1.0",
     "Description": "A lightweight native Dalamud DPS meter with job-colored bars, native FFXIV job icons, configurable refresh rate, native DoT tracking, and IINACT / ACT OverlayPlugin WebSocket support.",
     "ApplicableVersion": "any",
     "RepoUrl": "https://github.com/Winturqt/AetherMeter",
