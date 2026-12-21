@@ -11,18 +11,21 @@ public sealed class ConfigWindow : Window
     private readonly Configuration config;
     private readonly NativeCombatParser nativeParser;
     private readonly OverlayWebSocketClient wsClient;
+    private readonly JobSpriteManager jobSpriteManager;
     private readonly Action resetEncounterAction;
 
     public ConfigWindow(
         Configuration config,
         NativeCombatParser nativeParser,
         OverlayWebSocketClient wsClient,
+        JobSpriteManager jobSpriteManager,
         Action resetEncounterAction)
         : base("AetherMeter Settings###AetherMeterConfig")
     {
         this.config = config;
         this.nativeParser = nativeParser;
         this.wsClient = wsClient;
+        this.jobSpriteManager = jobSpriteManager;
         this.resetEncounterAction = resetEncounterAction;
 
         this.SizeConstraints = new WindowSizeConstraints
@@ -191,6 +194,33 @@ public sealed class ConfigWindow : Window
         {
             this.config.RoundDpsToThousands = roundToThousands;
             changed = true;
+        }
+
+        var showJobAnim = this.config.ShowJobAnimations;
+        if (ImGui.Checkbox("Show Job Bar Animations", ref showJobAnim))
+        {
+            this.config.ShowJobAnimations = showJobAnim;
+            changed = true;
+        }
+
+        if (this.config.ShowJobAnimations && this.jobSpriteManager.AvailableJobs.Count > 0)
+        {
+            ImGui.SameLine();
+            ImGui.SetNextItemWidth(90f);
+            if (ImGui.BeginCombo("Test Job", this.config.TestModePreviewJob))
+            {
+                foreach (var job in this.jobSpriteManager.AvailableJobs)
+                {
+                    var selected = string.Equals(job, this.config.TestModePreviewJob, StringComparison.OrdinalIgnoreCase);
+                    if (ImGui.Selectable(job, selected))
+                    {
+                        this.config.TestModePreviewJob = job;
+                        changed = true;
+                    }
+                }
+
+                ImGui.EndCombo();
+            }
         }
 
         ImGui.Separator();

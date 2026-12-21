@@ -67,6 +67,7 @@ public static class JobMeta
         ["RDM"] = new("RDM", "Red Mage",      62135, JobRole.MagicalRanged, Hex(0xE87B7B)),
         ["PCT"] = new("PCT", "Pictomancer",   62142, JobRole.MagicalRanged, Hex(0xFC92E1)),
         ["BLU"] = new("BLU", "Blue Mage",     62136, JobRole.MagicalRanged, Hex(0x2459FF)),
+        ["BST"] = new("BST", "Beastmaster",   62143, JobRole.MeleeDps,      Hex(0xC97A3B)),
     };
 
     public static JobInfo Get(string? jobAbbreviation)

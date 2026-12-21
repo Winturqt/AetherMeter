@@ -18,6 +18,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly Configuration configuration;
     private readonly NativeCombatParser nativeParser;
     private readonly OverlayWebSocketClient wsClient;
+    private readonly JobSpriteManager jobSpriteManager;
     private readonly WindowSystem windowSystem = new("AetherMeter");
     private readonly MeterWindow meterWindow;
     private readonly ConfigWindow configWindow;
@@ -63,11 +64,14 @@ public sealed class Plugin : IDalamudPlugin
             this.wsClient.Start(this.configuration.WebSocketUrl);
         }
 
-        this.configWindow = new ConfigWindow(this.configuration, this.nativeParser, this.wsClient, ResetEncounter);
+        this.jobSpriteManager = new JobSpriteManager(textureProvider);
+
+        this.configWindow = new ConfigWindow(this.configuration, this.nativeParser, this.wsClient, this.jobSpriteManager, ResetEncounter);
         this.meterWindow = new MeterWindow(
             this.configuration,
             this.nativeParser,
             this.wsClient,
+            this.jobSpriteManager,
             condition,
             textureProvider,
             () => this.configWindow.IsOpen = true);

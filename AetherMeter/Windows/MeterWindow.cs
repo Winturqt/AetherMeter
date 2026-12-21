@@ -16,6 +16,7 @@ public sealed class MeterWindow : Window
     private readonly Configuration config;
     private readonly NativeCombatParser nativeParser;
     private readonly OverlayWebSocketClient wsClient;
+    private readonly JobSpriteManager jobSpriteManager;
     private readonly ICondition condition;
     private readonly ITextureProvider textureProvider;
     private readonly Action openConfigAction;
@@ -23,12 +24,20 @@ public sealed class MeterWindow : Window
     private EncounterData? cachedEncounter;
     private DateTimeOffset lastRefresh = DateTimeOffset.MinValue;
     private DateTimeOffset lastSeenLocalDamageAt = DateTimeOffset.MinValue;
+    private DateTimeOffset lastSeenLocalCdhAt = DateTimeOffset.MinValue;
     private CombatDataSource lastDataSource;
+    private double? lastSelfDps;
+    private double? lastSelfCdhPct;
+    private JobAnimState jobAnimState = JobAnimState.Idle;
+    private DateTimeOffset jobAnimUpdatedAt = DateTimeOffset.MinValue;
+    private DateTimeOffset cdhBurstUntil = DateTimeOffset.MinValue;
+    private float smoothedSelfRatio = 1f;
 
     public MeterWindow(
         Configuration config,
         NativeCombatParser nativeParser,
         OverlayWebSocketClient wsClient,
+        JobSpriteManager jobSpriteManager,
         ICondition condition,
         ITextureProvider textureProvider,
         Action openConfigAction)
@@ -37,6 +46,7 @@ public sealed class MeterWindow : Window
         this.config = config;
         this.nativeParser = nativeParser;
         this.wsClient = wsClient;
+        this.jobSpriteManager = jobSpriteManager;
         this.condition = condition;
         this.textureProvider = textureProvider;
         this.openConfigAction = openConfigAction;
@@ -107,11 +117,25 @@ public sealed class MeterWindow : Window
     {
         this.cachedEncounter = null;
         this.lastRefresh = DateTimeOffset.MinValue;
+        this.lastSelfDps = null;
+        this.lastSelfCdhPct = null;
+        this.jobAnimState = JobAnimState.Idle;
+        this.cdhBurstUntil = DateTimeOffset.MinValue;
     }
 
     public override void Draw()
     {
         var latestLocalDamage = this.nativeParser.LastLocalPlayerDamageAt;
+        var latestLocalCdh = this.nativeParser.LastLocalPlayerCdhAt;
+        if (latestLocalCdh > this.lastSeenLocalCdhAt)
+        {
+            this.lastSeenLocalCdhAt = latestLocalCdh;
+            if (!this.config.TestMode)
+            {
+                this.cdhBurstUntil = DateTimeOffset.UtcNow.AddSeconds(1.3);
+            }
+        }
+
         if (this.config.TestMode)
         {
             if (latestLocalDamage > this.lastSeenLocalDamageAt)
@@ -319,9 +343,163 @@ public sealed class MeterWindow : Window
                 ? this.nativeParser.GetSnapshot()
                 : this.wsClient.CurrentEncounter;
             this.lastRefresh = now;
+            UpdateJobAnimStateFromEncounter(this.cachedEncounter, now);
         }
 
         return this.cachedEncounter;
+    }
+
+    private void UpdateJobAnimStateFromEncounter(EncounterData? encounter, DateTimeOffset now)
+    {
+        if (encounter == null)
+        {
+            this.lastSelfDps = null;
+            this.lastSelfCdhPct = null;
+            this.jobAnimState = JobAnimState.Idle;
+            return;
+        }
+
+        CombatantData? self = null;
+        for (var i = 0; i < encounter.Combatants.Count; i++)
+        {
+            if (encounter.Combatants[i].IsSelf)
+            {
+                self = encounter.Combatants[i];
+                break;
+            }
+        }
+
+        if (self == null)
+        {
+            return;
+        }
+
+        // In WebSocket mode, also trigger CDH burst if CritDirectHit% ticks upward.
+        if (this.config.DataSource == CombatDataSource.OverlayWebSocket &&
+            this.lastSelfCdhPct != null &&
+            self.CritDirectHitPercent > this.lastSelfCdhPct.Value + 0.05d)
+        {
+            this.cdhBurstUntil = now.AddSeconds(1.3);
+        }
+
+        this.lastSelfCdhPct = self.CritDirectHitPercent;
+
+        if (this.lastSelfDps == null)
+        {
+            if (self.Dps > 0d)
+            {
+                this.jobAnimState = JobAnimState.Attack;
+                this.jobAnimUpdatedAt = now;
+            }
+        }
+        else if (self.Dps > this.lastSelfDps.Value + 1d)
+        {
+            this.jobAnimState = JobAnimState.Attack;
+            this.jobAnimUpdatedAt = now;
+        }
+        else if (self.Dps < this.lastSelfDps.Value - 1d)
+        {
+            this.jobAnimState = JobAnimState.Defend;
+            this.jobAnimUpdatedAt = now;
+        }
+
+        this.lastSelfDps = self.Dps;
+    }
+
+    private JobAnimState GetCurrentJobAnimState()
+    {
+        if (this.config.TestMode)
+        {
+            // Demo all 3 states in Test Mode: 2.5s Attack -> 1.8s CDH Burst -> 2.5s Defend.
+            var cycle = ImGui.GetTime() % 6.8;
+            if (cycle < 2.5) return JobAnimState.Attack;
+            if (cycle < 4.3) return JobAnimState.CdhBurst;
+            return JobAnimState.Defend;
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        if (now < this.cdhBurstUntil)
+        {
+            return JobAnimState.CdhBurst;
+        }
+
+        var holdDuration = Math.Max(4.0, this.config.RefreshIntervalSeconds + 2.0);
+        if ((now - this.jobAnimUpdatedAt).TotalSeconds > holdDuration)
+        {
+            return JobAnimState.Idle;
+        }
+
+        return this.jobAnimState;
+    }
+
+    private void DrawJobSprite(ImDrawListPtr drawList, JobSpriteSet spriteSet, Vector2 barPos, Vector2 barMax, float fillRightX, float minX, float maxRightX)
+    {
+        var state = GetCurrentJobAnimState();
+        var time = ImGui.GetTime();
+
+        IReadOnlyList<ISharedImmediateTexture> frames;
+        double frameDuration;
+        var jitterX = 0f;
+        var scaleMult = 1.18f;
+
+        switch (state)
+        {
+            case JobAnimState.CdhBurst when spriteSet.CdhFrames.Count > 0:
+                frames = spriteSet.CdhFrames;
+                frameDuration = 0.14;
+                scaleMult = 1.32f;
+                break;
+
+            case JobAnimState.Defend when spriteSet.DefendFrames.Count > 0:
+                frames = spriteSet.DefendFrames;
+                frameDuration = 0.22;
+                var defIdx = (int)(time / frameDuration) % frames.Count;
+                if (defIdx > 0)
+                {
+                    jitterX = ((int)(time * 40) % 2 == 0) ? -1f : 0.5f;
+                }
+
+                break;
+
+            case JobAnimState.Attack when spriteSet.AttackFrames.Count > 0:
+                frames = spriteSet.AttackFrames;
+                frameDuration = 0.14;
+                break;
+
+            default:
+                frames = spriteSet.AttackFrames.Count > 0
+                    ? spriteSet.AttackFrames
+                    : spriteSet.DefendFrames.Count > 0
+                        ? spriteSet.DefendFrames
+                        : spriteSet.CdhFrames;
+                frameDuration = 10.0;
+                break;
+        }
+
+        if (frames.Count == 0)
+        {
+            return;
+        }
+
+        var idx = state == JobAnimState.Idle ? 0 : (int)(time / frameDuration) % frames.Count;
+        var wrap = frames[idx].GetWrapOrDefault();
+        if (wrap == null)
+        {
+            return;
+        }
+
+        var barHeight = barMax.Y - barPos.Y;
+        var spriteSize = Math.Clamp(barHeight * scaleMult, 22f, 52f);
+
+        var desiredX = fillRightX - (spriteSize * 0.72f);
+        var maxAllowedX = maxRightX - spriteSize - 4f;
+        var spriteX = Math.Clamp(desiredX, minX, Math.Max(minX, maxAllowedX)) + jitterX;
+        var spriteY = barMax.Y - spriteSize + 1f;
+
+        drawList.AddImage(
+            wrap.Handle,
+            new Vector2(spriteX, spriteY),
+            new Vector2(spriteX + spriteSize, spriteY + spriteSize));
     }
 
     private void DrawEmptyState()
@@ -355,8 +533,21 @@ public sealed class MeterWindow : Window
         var pos = ImGui.GetCursorScreenPos();
         var maxPos = new Vector2(pos.X + availWidth, pos.Y + barHeight);
 
-        var jobInfo = JobMeta.Get(combatant.Job);
-        var ratio = (float)Math.Clamp(combatant.Dps / topDps, 0.02d, 1d);
+        var jobKey = combatant.IsSelf && this.config.TestMode && !string.IsNullOrWhiteSpace(this.config.TestModePreviewJob)
+            ? this.config.TestModePreviewJob
+            : combatant.Job;
+        var jobInfo = JobMeta.Get(jobKey);
+        var spriteSet = combatant.IsSelf && this.config.ShowJobAnimations
+            ? this.jobSpriteManager.GetForJob(jobKey)
+            : null;
+        var targetRatio = (float)Math.Clamp(combatant.Dps / topDps, 0.02d, 1d);
+        var ratio = targetRatio;
+        if (combatant.IsSelf && spriteSet != null)
+        {
+            var dt = Math.Clamp(ImGui.GetIO().DeltaTime, 0.001f, 0.1f);
+            this.smoothedSelfRatio += (targetRatio - this.smoothedSelfRatio) * Math.Min(1f, dt * 8f);
+            ratio = this.smoothedSelfRatio;
+        }
 
         // Background track
         drawList.AddRectFilled(
@@ -416,10 +607,19 @@ public sealed class MeterWindow : Window
             : combatant.Name;
 
         var label = this.config.ShowRankNumbers ? $"{rank}. {displayName}" : displayName;
-        var maxNameWidth = Math.Max(30f, rightX - leftX - 8f);
+        var showJobSprite = spriteSet != null;
+        var spriteReserve = showJobSprite ? Math.Clamp(barHeight * 1.25f, 22f, 52f) + 6f : 0f;
+        var maxNameWidth = Math.Max(30f, rightX - leftX - spriteReserve - 8f);
         label = TruncateText(label, maxNameWidth);
 
         DrawShadowedText(drawList, new Vector2(leftX, textY), label, textColor, shadowColor);
+
+        if (showJobSprite)
+        {
+            var labelEndX = leftX + ImGui.CalcTextSize(label).X + 4f;
+            DrawJobSprite(drawList, spriteSet!, pos, maxPos, fillMax.X, labelEndX, rightX);
+        }
+
         DrawShadowedText(drawList, new Vector2(rightX, textY), rightStats, textColor, shadowColor);
 
         if (this.config.BarSpacing > 0f)
