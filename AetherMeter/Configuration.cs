@@ -30,6 +30,7 @@ public sealed class Configuration : IPluginConfiguration
     public bool HideInCutscenes { get; set; } = true;
     public bool LockWindow { get; set; } = false;
     public bool AnonymizeNames { get; set; } = false;
+    public bool ShowSelfOnly { get; set; } = false;
     public float RefreshIntervalSeconds { get; set; } = 2.0f;
 
     // Appearance

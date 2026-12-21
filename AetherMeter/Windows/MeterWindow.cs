@@ -86,8 +86,7 @@ public sealed class MeterWindow : Window
         if (this.config.LockWindow)
         {
             flags |= ImGuiWindowFlags.NoMove
-                | ImGuiWindowFlags.NoResize
-                | ImGuiWindowFlags.NoInputs;
+                | ImGuiWindowFlags.NoResize;
         }
 
         this.Flags = flags;
@@ -130,6 +129,34 @@ public sealed class MeterWindow : Window
 
         var encounter = GetDisplayEncounter();
 
+        if (ImGui.BeginPopupContextWindow("AetherMeterContextMenu"))
+        {
+            if (ImGui.MenuItem("Settings (/am config)"))
+            {
+                this.openConfigAction();
+            }
+
+            if (ImGui.MenuItem("Personal Mode (Self Only)", string.Empty, this.config.ShowSelfOnly))
+            {
+                this.config.ShowSelfOnly = !this.config.ShowSelfOnly;
+                this.config.Save();
+            }
+
+            if (this.config.DataSource == CombatDataSource.NativeStandalone && ImGui.MenuItem("Reset Encounter (/am reset)"))
+            {
+                this.nativeParser.ResetEncounter();
+                InvalidateCache();
+            }
+
+            if (ImGui.MenuItem("Lock Window Position & Size", string.Empty, this.config.LockWindow))
+            {
+                this.config.LockWindow = !this.config.LockWindow;
+                this.config.Save();
+            }
+
+            ImGui.EndPopup();
+        }
+
         if (this.config.ShowHeader)
         {
             DrawHeader(encounter);
@@ -139,6 +166,29 @@ public sealed class MeterWindow : Window
         if (encounter == null || encounter.Combatants.Count == 0)
         {
             DrawEmptyState();
+            return;
+        }
+
+        if (this.config.ShowSelfOnly)
+        {
+            var selfIndex = -1;
+            for (var i = 0; i < encounter.Combatants.Count; i++)
+            {
+                if (encounter.Combatants[i].IsSelf)
+                {
+                    selfIndex = i;
+                    break;
+                }
+            }
+
+            if (selfIndex < 0)
+            {
+                ImGui.TextColored(new Vector4(0.68f, 0.72f, 0.80f, 0.85f), "Waiting for your damage...");
+                return;
+            }
+
+            var self = encounter.Combatants[selfIndex];
+            DrawCombatantBar(selfIndex + 1, self, Math.Max(self.Dps, 1d));
             return;
         }
 
@@ -186,56 +236,57 @@ public sealed class MeterWindow : Window
 
         var rightText = $"{duration}  |  {totalDpsText}";
         var rightTextWidth = ImGui.CalcTextSize(rightText).X;
-        var showReset = !this.config.LockWindow && !this.config.TestMode && this.config.DataSource == CombatDataSource.NativeStandalone;
-        var buttonReserve = this.config.LockWindow ? 0f : (showReset ? 46f : 26f);
-        var maxTitleWidth = Math.Max(40f, availWidth - rightTextWidth - buttonReserve - 24f);
+        var framePadX = ImGui.GetStyle().FramePadding.X * 2f;
+        var cfgBtnWidth = Math.Max(18f, ImGui.CalcTextSize("*").X + framePadX);
+        var resetBtnWidth = Math.Max(18f, ImGui.CalcTextSize("R").X + framePadX);
+        var showReset = !this.config.TestMode && this.config.DataSource == CombatDataSource.NativeStandalone;
+        var buttonGap = 4f;
+        var buttonReserve = showReset
+            ? resetBtnWidth + cfgBtnWidth + (buttonGap * 2f) + 4f
+            : cfgBtnWidth + buttonGap + 4f;
+        var contentRight = ImGui.GetWindowContentRegionMax().X;
+        var maxTitleWidth = Math.Max(24f, availWidth - rightTextWidth - buttonReserve - 20f);
 
         var clippedTitle = TruncateText(title, maxTitleWidth);
         ImGui.TextColored(new Vector4(0.92f, 0.94f, 0.98f, 0.95f), clippedTitle);
 
-        ImGui.SameLine();
-        var rightStartX = ImGui.GetWindowContentRegionMax().X - rightTextWidth - buttonReserve;
-        if (rightStartX > ImGui.GetCursorPosX())
-        {
-            ImGui.SetCursorPosX(rightStartX);
-        }
-
+        var rightStartX = contentRight - rightTextWidth - buttonReserve;
+        ImGui.SameLine(Math.Max(ImGui.GetCursorPosX() + 6f, rightStartX));
         ImGui.TextColored(new Vector4(0.70f, 0.75f, 0.85f, 0.90f), rightText);
 
-        if (!this.config.LockWindow)
+        ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(1f, 1f, 1f, 0.06f));
+        ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(1f, 1f, 1f, 0.16f));
+        ImGui.PushStyleColor(ImGuiCol.ButtonActive, new Vector4(1f, 1f, 1f, 0.24f));
+
+        var cfgX = contentRight - cfgBtnWidth;
+        if (showReset)
         {
-            ImGui.PushStyleColor(ImGuiCol.Button, Vector4.Zero);
-            ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(1f, 1f, 1f, 0.12f));
-            ImGui.PushStyleColor(ImGuiCol.ButtonActive, new Vector4(1f, 1f, 1f, 0.20f));
-
-            if (showReset)
+            var resetX = cfgX - buttonGap - resetBtnWidth;
+            ImGui.SameLine(resetX);
+            if (ImGui.SmallButton("R##AetherMeterReset"))
             {
-                ImGui.SameLine(ImGui.GetWindowContentRegionMax().X - 40f);
-                if (ImGui.SmallButton("R##AetherMeterReset"))
-                {
-                    this.nativeParser.ResetEncounter();
-                    InvalidateCache();
-                }
-
-                if (ImGui.IsItemHovered())
-                {
-                    ImGui.SetTooltip("Reset Encounter (/am reset)");
-                }
-            }
-
-            ImGui.SameLine(ImGui.GetWindowContentRegionMax().X - 20f);
-            if (ImGui.SmallButton("*##AetherMeterCfg"))
-            {
-                this.openConfigAction();
+                this.nativeParser.ResetEncounter();
+                InvalidateCache();
             }
 
             if (ImGui.IsItemHovered())
             {
-                ImGui.SetTooltip("Open AetherMeter Settings (/am config)");
+                ImGui.SetTooltip("Reset Encounter (/am reset)");
             }
-
-            ImGui.PopStyleColor(3);
         }
+
+        ImGui.SameLine(cfgX);
+        if (ImGui.SmallButton("*##AetherMeterCfg"))
+        {
+            this.openConfigAction();
+        }
+
+        if (ImGui.IsItemHovered())
+        {
+            ImGui.SetTooltip("Open AetherMeter Settings (/am config)");
+        }
+
+        ImGui.PopStyleColor(3);
 
         // Subtle separator line
         var sepY = ImGui.GetCursorScreenPos().Y + 1f;
@@ -333,7 +384,7 @@ public sealed class MeterWindow : Window
 
         // Reserve hit area for hover tooltips
         ImGui.Dummy(new Vector2(availWidth, barHeight));
-        if (!this.config.LockWindow && ImGui.IsItemHovered())
+        if (ImGui.IsItemHovered())
         {
             DrawCombatantTooltip(combatant, jobInfo);
         }

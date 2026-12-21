@@ -74,6 +74,13 @@ public sealed class ConfigWindow : Window
             changed = true;
         }
 
+        var showSelfOnly = this.config.ShowSelfOnly;
+        if (ImGui.Checkbox("Show Only Myself (Personal Mode)", ref showSelfOnly))
+        {
+            this.config.ShowSelfOnly = showSelfOnly;
+            changed = true;
+        }
+
         var testMode = this.config.TestMode;
         if (ImGui.Checkbox("Test Mode (Show Sample 8-Player Raid Data)", ref testMode))
         {
@@ -84,7 +91,7 @@ public sealed class ConfigWindow : Window
         ImGui.Separator();
 
         var lockWindow = this.config.LockWindow;
-        if (ImGui.Checkbox("Lock Window (Click-Through)", ref lockWindow))
+        if (ImGui.Checkbox("Lock Window Position & Size", ref lockWindow))
         {
             this.config.LockWindow = lockWindow;
             changed = true;
@@ -131,7 +138,7 @@ public sealed class ConfigWindow : Window
         ImGui.BulletText("/am or /aethermeter  - Toggle meter visibility");
         ImGui.BulletText("/am config           - Open this settings window");
         ImGui.BulletText("/am test             - Toggle Test Mode");
-        ImGui.BulletText("/am lock             - Toggle click-through lock");
+        ImGui.BulletText("/am lock             - Toggle window position/size lock");
         ImGui.BulletText("/am reset            - Reset native encounter");
 
         if (changed)
