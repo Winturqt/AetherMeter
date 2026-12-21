@@ -463,6 +463,34 @@ public sealed class ConfigWindow : Window
             this.wsClient.Stop();
         }
 
+        ImGui.SameLine();
+
+        if (ImGui.Button("End / Reset Encounter"))
+        {
+            this.resetEncounterAction();
+        }
+
+        ImGui.Spacing();
+
+        var wsAutoReset = this.config.WebSocketAutoReset;
+        if (ImGui.Checkbox("Auto-Reset Encounter After Inactivity", ref wsAutoReset))
+        {
+            this.config.WebSocketAutoReset = wsAutoReset;
+            this.wsClient.AutoResetEnabled = wsAutoReset;
+            changed = true;
+        }
+
+        if (this.config.WebSocketAutoReset)
+        {
+            var wsResetSec = this.config.WebSocketResetSeconds;
+            if (ImGui.SliderInt("Inactivity Timeout", ref wsResetSec, 5, 120, "%d sec"))
+            {
+                this.config.WebSocketResetSeconds = wsResetSec;
+                this.wsClient.AutoResetSeconds = wsResetSec;
+                changed = true;
+            }
+        }
+
         ImGui.Spacing();
         ImGui.Separator();
         ImGui.Spacing();

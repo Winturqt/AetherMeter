@@ -1,7 +1,7 @@
 <Project Sdk="Dalamud.NET.Sdk/15.0.0">
   <PropertyGroup>
     <Authors>Wintur</Authors>
-    <Version>0.2.1.0</Version>
+    <Version>0.2.2.0</Version>
     <Description>A clean, modern minimal DPS meter overlay for FFXIV powered by IINACT / OverlayPlugin WebSocket.</Description>
     <PackageProjectUrl>https://github.com/Winturqt/AetherMeter</PackageProjectUrl>
     <Nullable>enable</Nullable>

@@ -20,6 +20,7 @@ public sealed class MeterWindow : Window
     private readonly ICondition condition;
     private readonly ITextureProvider textureProvider;
     private readonly Action openConfigAction;
+    private readonly Action resetEncounterAction;
     private readonly EncounterData mockEncounter = MockEncounterFactory.CreateSample();
     private EncounterData? cachedEncounter;
     private DateTimeOffset lastRefresh = DateTimeOffset.MinValue;
@@ -37,7 +38,8 @@ public sealed class MeterWindow : Window
         JobSpriteManager jobSpriteManager,
         ICondition condition,
         ITextureProvider textureProvider,
-        Action openConfigAction)
+        Action openConfigAction,
+        Action resetEncounterAction)
         : base("AetherMeter###AetherMeterMain")
     {
         this.config = config;
@@ -47,6 +49,7 @@ public sealed class MeterWindow : Window
         this.condition = condition;
         this.textureProvider = textureProvider;
         this.openConfigAction = openConfigAction;
+        this.resetEncounterAction = resetEncounterAction;
 
         this.SizeConstraints = new WindowSizeConstraints
         {
@@ -161,10 +164,9 @@ public sealed class MeterWindow : Window
                 this.config.Save();
             }
 
-            if (this.config.DataSource == CombatDataSource.NativeStandalone && ImGui.MenuItem("Reset Encounter (/am reset)"))
+            if (ImGui.MenuItem("Reset Encounter (/am reset)"))
             {
-                this.nativeParser.ResetEncounter();
-                InvalidateCache();
+                this.resetEncounterAction();
             }
 
             if (ImGui.MenuItem("Lock Window Position & Size", string.Empty, this.config.LockWindow))
@@ -258,7 +260,7 @@ public sealed class MeterWindow : Window
         var framePadX = ImGui.GetStyle().FramePadding.X * 2f;
         var cfgBtnWidth = Math.Max(18f, ImGui.CalcTextSize("*").X + framePadX);
         var resetBtnWidth = Math.Max(18f, ImGui.CalcTextSize("R").X + framePadX);
-        var showReset = !this.config.TestMode && this.config.DataSource == CombatDataSource.NativeStandalone;
+        var showReset = !this.config.TestMode;
         var buttonGap = 4f;
         var buttonReserve = showReset
             ? resetBtnWidth + cfgBtnWidth + (buttonGap * 2f) + 4f
@@ -284,8 +286,7 @@ public sealed class MeterWindow : Window
             ImGui.SameLine(resetX);
             if (ImGui.SmallButton("R##AetherMeterReset"))
             {
-                this.nativeParser.ResetEncounter();
-                InvalidateCache();
+                this.resetEncounterAction();
             }
 
             if (ImGui.IsItemHovered())

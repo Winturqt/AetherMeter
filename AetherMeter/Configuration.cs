@@ -22,6 +22,8 @@ public sealed class Configuration : IPluginConfiguration
     public int NativeResetSeconds { get; set; } = 30;
     public string WebSocketUrl { get; set; } = "ws://127.0.0.1:10501/ws";
     public bool AutoConnect { get; set; } = true;
+    public bool WebSocketAutoReset { get; set; } = true;
+    public int WebSocketResetSeconds { get; set; } = 30;
 
     // Visibility & Behavior
     public bool ShowMeter { get; set; } = true;

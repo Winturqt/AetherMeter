@@ -24,17 +24,26 @@ public sealed class OverlayWebSocketClient : IDisposable
 {
     private static readonly byte[] SubscribePayload =
         Encoding.UTF8.GetBytes("""{"call":"subscribe","events":["CombatData"]}""");
+    private static readonly byte[] RequestEndPayload =
+        Encoding.UTF8.GetBytes("""{"call":"requestEnd"}""");
 
     private readonly IPluginLog log;
     private readonly object sync = new();
+    private readonly SemaphoreSlim sendLock = new(1, 1);
 
     private CancellationTokenSource? cts;
+    private ClientWebSocket? activeSocket;
     private Task? loopTask;
     private string currentUrl = "ws://127.0.0.1:10501/ws";
+    private long lastObservedTotalDamage = -1;
+    private DateTimeOffset lastDamageChangedAt = DateTimeOffset.MinValue;
+    private bool autoEndSentForCurrentEncounter;
 
     public ConnectionState State { get; private set; } = ConnectionState.Disconnected;
     public string? LastError { get; private set; }
     public EncounterData? CurrentEncounter { get; private set; }
+    public bool AutoResetEnabled { get; set; } = true;
+    public int AutoResetSeconds { get; set; } = 30;
 
     public OverlayWebSocketClient(IPluginLog log)
     {
@@ -83,7 +92,50 @@ public sealed class OverlayWebSocketClient : IDisposable
         }
 
         this.loopTask = null;
+        this.activeSocket = null;
         this.State = ConnectionState.Disconnected;
+    }
+
+    public void RequestEndEncounter()
+    {
+        this.CurrentEncounter = null;
+        this.lastObservedTotalDamage = -1;
+        this.lastDamageChangedAt = DateTimeOffset.MinValue;
+        this.autoEndSentForCurrentEncounter = true;
+
+        var ws = this.activeSocket;
+        if (ws == null || ws.State != WebSocketState.Open)
+        {
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await this.sendLock.WaitAsync().ConfigureAwait(false);
+                try
+                {
+                    if (ws.State == WebSocketState.Open)
+                    {
+                        await ws.SendAsync(
+                            new ArraySegment<byte>(RequestEndPayload),
+                            WebSocketMessageType.Text,
+                            endOfMessage: true,
+                            CancellationToken.None).ConfigureAwait(false);
+                        this.log.Debug("Sent requestEnd to OverlayPlugin WebSocket.");
+                    }
+                }
+                finally
+                {
+                    this.sendLock.Release();
+                }
+            }
+            catch (Exception ex)
+            {
+                this.log.Debug($"Failed to send requestEnd: {ex.Message}");
+            }
+        });
     }
 
     private async Task RunLoopAsync(string url, CancellationToken token)
@@ -106,6 +158,7 @@ public sealed class OverlayWebSocketClient : IDisposable
                 }
 
                 await ws.ConnectAsync(uri, token).ConfigureAwait(false);
+                this.activeSocket = ws;
                 await ws.SendAsync(
                     new ArraySegment<byte>(SubscribePayload),
                     WebSocketMessageType.Text,
@@ -126,6 +179,13 @@ public sealed class OverlayWebSocketClient : IDisposable
                 this.State = ConnectionState.Error;
                 this.LastError = ex.Message;
                 this.log.Debug($"OverlayPlugin WebSocket connection error: {ex.Message}");
+            }
+            finally
+            {
+                if (ReferenceEquals(this.activeSocket, ws))
+                {
+                    this.activeSocket = null;
+                }
             }
 
             if (token.IsCancellationRequested)
@@ -251,6 +311,14 @@ public sealed class OverlayWebSocketClient : IDisposable
 
             combatants.Sort((a, b) => b.Dps.CompareTo(a.Dps));
 
+            var now = DateTimeOffset.UtcNow;
+            if (totalDamage != this.lastObservedTotalDamage && totalDamage > 0)
+            {
+                this.lastObservedTotalDamage = totalDamage;
+                this.lastDamageChangedAt = now;
+                this.autoEndSentForCurrentEncounter = false;
+            }
+
             this.CurrentEncounter = new EncounterData(
                 Title: title,
                 Duration: duration,
@@ -259,7 +327,16 @@ public sealed class OverlayWebSocketClient : IDisposable
                 TotalDamage: totalDamage,
                 IsActive: isActive,
                 Combatants: combatants,
-                UpdatedAt: DateTimeOffset.UtcNow);
+                UpdatedAt: now);
+
+            if (this.AutoResetEnabled &&
+                isActive &&
+                !this.autoEndSentForCurrentEncounter &&
+                this.lastDamageChangedAt != DateTimeOffset.MinValue &&
+                (now - this.lastDamageChangedAt).TotalSeconds >= Math.Max(5, this.AutoResetSeconds))
+            {
+                RequestEndEncounter();
+            }
         }
         catch (Exception ex)
         {
@@ -329,5 +406,6 @@ public sealed class OverlayWebSocketClient : IDisposable
     public void Dispose()
     {
         Stop();
+        this.sendLock.Dispose();
     }
 }

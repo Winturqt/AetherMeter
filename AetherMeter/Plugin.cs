@@ -58,7 +58,11 @@ public sealed class Plugin : IDalamudPlugin
             InactivityResetSeconds = this.configuration.NativeResetSeconds,
         };
 
-        this.wsClient = new OverlayWebSocketClient(log);
+        this.wsClient = new OverlayWebSocketClient(log)
+        {
+            AutoResetEnabled = this.configuration.WebSocketAutoReset,
+            AutoResetSeconds = this.configuration.WebSocketResetSeconds,
+        };
         if (this.configuration.DataSource == CombatDataSource.OverlayWebSocket && this.configuration.AutoConnect)
         {
             this.wsClient.Start(this.configuration.WebSocketUrl);
@@ -81,7 +85,8 @@ public sealed class Plugin : IDalamudPlugin
             this.jobSpriteManager,
             condition,
             textureProvider,
-            () => this.configWindow.IsOpen = true);
+            () => this.configWindow.IsOpen = true,
+            ResetEncounter);
 
         this.meterWindow.IsOpen = true;
 
@@ -135,6 +140,11 @@ public sealed class Plugin : IDalamudPlugin
     private void ResetEncounter()
     {
         this.nativeParser.ResetEncounter();
+        if (this.configuration.DataSource == CombatDataSource.OverlayWebSocket)
+        {
+            this.wsClient.RequestEndEncounter();
+        }
+
         this.meterWindow.InvalidateCache();
     }
 
