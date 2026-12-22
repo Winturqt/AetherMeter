@@ -61,9 +61,24 @@ public sealed unsafe class NativeCombatParser : IDisposable
 
     private readonly Dictionary<uint, MutableCombatant> combatants = new();
     private readonly Dictionary<string, (DateTimeOffset LastActionAt, DateTimeOffset LastCdhAt)> playerAnimTimings = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, long> damageByTargetName = new(StringComparer.OrdinalIgnoreCase);
     private DateTimeOffset? encounterStart;
     private DateTimeOffset? lastDamageTime;
     private string encounterTitle = "Encounter";
+
+    public string? PrimaryTargetName
+    {
+        get
+        {
+            lock (this.sync)
+            {
+                return !string.IsNullOrWhiteSpace(this.encounterTitle) &&
+                       !string.Equals(this.encounterTitle, "Encounter", StringComparison.OrdinalIgnoreCase)
+                    ? this.encounterTitle
+                    : null;
+            }
+        }
+    }
 
     public bool IsHookActive => this.receiveHook is { IsEnabled: true };
     public string? HookError { get; private set; }
@@ -117,6 +132,7 @@ public sealed unsafe class NativeCombatParser : IDisposable
         {
             this.combatants.Clear();
             this.playerAnimTimings.Clear();
+            this.damageByTargetName.Clear();
             this.encounterStart = null;
             this.lastDamageTime = null;
             this.encounterTitle = "Encounter";
@@ -800,6 +816,7 @@ public sealed unsafe class NativeCombatParser : IDisposable
             (now - this.lastDamageTime.Value).TotalSeconds > Math.Max(5, this.InactivityResetSeconds))
         {
             this.combatants.Clear();
+            this.damageByTargetName.Clear();
             this.encounterStart = null;
             this.encounterTitle = "Encounter";
         }
@@ -816,9 +833,19 @@ public sealed unsafe class NativeCombatParser : IDisposable
             }
         }
 
-        if (targetName != null && this.encounterTitle == "Encounter")
+        if (!string.IsNullOrWhiteSpace(targetName))
         {
-            this.encounterTitle = targetName;
+            this.damageByTargetName.TryGetValue(targetName, out var prevTargetDmg);
+            var newTargetDmg = prevTargetDmg + damage;
+            this.damageByTargetName[targetName] = newTargetDmg;
+
+            // Always label the encounter by whichever enemy took the most total damage (boss > add).
+            if (this.encounterTitle == "Encounter" ||
+                !this.damageByTargetName.TryGetValue(this.encounterTitle, out var currentTitleDmg) ||
+                newTargetDmg >= currentTitleDmg)
+            {
+                this.encounterTitle = targetName;
+            }
         }
 
         var entry = GetOrCreateCombatantLocked(player, localPlayer);

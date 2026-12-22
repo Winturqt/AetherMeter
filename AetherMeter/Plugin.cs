@@ -15,7 +15,14 @@ public sealed class Plugin : IDalamudPlugin
 
     private readonly IDalamudPluginInterface pluginInterface;
     private readonly ICommandManager commandManager;
+    private readonly IFramework framework;
+    private readonly IDutyState dutyState;
+    private readonly IPluginLog log;
     private readonly Configuration configuration;
+    private readonly IDutyState.DutyWipedDelegate onDutyWiped;
+    private readonly IDutyState.DutyRecommencedDelegate onDutyRecommenced;
+    private bool wipeArchived;
+    private DateTimeOffset? pendingWipeClearAt;
     private readonly DeathRecapTracker deathRecapTracker;
     private readonly EncounterHistoryStore historyStore;
     private readonly NativeCombatParser nativeParser;
@@ -32,6 +39,7 @@ public sealed class Plugin : IDalamudPlugin
         ICommandManager commandManager,
         ICondition condition,
         IClientState clientState,
+        IDutyState dutyState,
         IFramework framework,
         ITextureProvider textureProvider,
         IGameInteropProvider gameInteropProvider,
@@ -42,6 +50,9 @@ public sealed class Plugin : IDalamudPlugin
     {
         this.pluginInterface = pluginInterface;
         this.commandManager = commandManager;
+        this.framework = framework;
+        this.dutyState = dutyState;
+        this.log = log;
 
         this.configuration = this.pluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
         if (this.configuration.Version < 2)
@@ -125,6 +136,11 @@ public sealed class Plugin : IDalamudPlugin
         this.pluginInterface.UiBuilder.Draw += this.windowSystem.Draw;
         this.pluginInterface.UiBuilder.OpenConfigUi += ToggleConfigUi;
         this.pluginInterface.UiBuilder.OpenMainUi += ToggleMeter;
+        this.onDutyWiped = _ => OnDutyWiped();
+        this.onDutyRecommenced = _ => OnDutyRecommenced();
+        this.dutyState.DutyWiped += this.onDutyWiped;
+        this.dutyState.DutyRecommenced += this.onDutyRecommenced;
+        this.framework.Update += OnFrameworkUpdate;
     }
 
     private void OnCommand(string command, string args)
@@ -174,13 +190,57 @@ public sealed class Plugin : IDalamudPlugin
         }
     }
 
+    private void OnDutyWiped()
+    {
+        this.log.Debug("Duty wipe detected; archiving pull and awaiting respawn.");
+        this.meterWindow.ArchiveCurrentBeforeReset();
+        this.wipeArchived = true;
+        // Fallback clear in case DutyRecommenced does not fire (e.g., certain dungeon boss wipes).
+        this.pendingWipeClearAt = DateTimeOffset.UtcNow.AddSeconds(4.5);
+    }
+
+    private void OnDutyRecommenced()
+    {
+        this.log.Debug("Duty recommenced; resetting meter to a fresh blank page.");
+        this.pendingWipeClearAt = null;
+        ResetAfterWipeConfirmed();
+    }
+
+    private void OnFrameworkUpdate(IFramework _)
+    {
+        if (this.pendingWipeClearAt != null && DateTimeOffset.UtcNow >= this.pendingWipeClearAt.Value)
+        {
+            this.pendingWipeClearAt = null;
+            ResetAfterWipeConfirmed();
+        }
+    }
+
+    private void ResetAfterWipeConfirmed()
+    {
+        if (!this.wipeArchived)
+        {
+            this.meterWindow.ArchiveCurrentBeforeReset();
+        }
+
+        this.wipeArchived = false;
+        this.nativeParser.ResetEncounter();
+        if (this.configuration.DataSource == CombatDataSource.OverlayWebSocket)
+        {
+            this.wsClient.RequestEndEncounter(awaitFreshEncounter: true);
+        }
+
+        this.meterWindow.InvalidateCache();
+    }
+
     private void ResetEncounter()
     {
+        this.pendingWipeClearAt = null;
+        this.wipeArchived = false;
         this.meterWindow.ArchiveCurrentBeforeReset();
         this.nativeParser.ResetEncounter();
         if (this.configuration.DataSource == CombatDataSource.OverlayWebSocket)
         {
-            this.wsClient.RequestEndEncounter();
+            this.wsClient.RequestEndEncounter(awaitFreshEncounter: true);
         }
 
         this.meterWindow.InvalidateCache();
@@ -199,6 +259,9 @@ public sealed class Plugin : IDalamudPlugin
 
     public void Dispose()
     {
+        this.framework.Update -= OnFrameworkUpdate;
+        this.dutyState.DutyWiped -= this.onDutyWiped;
+        this.dutyState.DutyRecommenced -= this.onDutyRecommenced;
         this.pluginInterface.UiBuilder.Draw -= this.windowSystem.Draw;
         this.pluginInterface.UiBuilder.OpenConfigUi -= ToggleConfigUi;
         this.pluginInterface.UiBuilder.OpenMainUi -= ToggleMeter;

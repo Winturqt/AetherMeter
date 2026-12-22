@@ -36,8 +36,10 @@ public sealed class OverlayWebSocketClient : IDisposable
     private Task? loopTask;
     private string currentUrl = "ws://127.0.0.1:10501/ws";
     private long lastObservedTotalDamage = -1;
+    private long clearedTotalDamage = -1;
     private DateTimeOffset lastDamageChangedAt = DateTimeOffset.MinValue;
     private bool autoEndSentForCurrentEncounter;
+    private bool awaitingFreshEncounter;
 
     public ConnectionState State { get; private set; } = ConnectionState.Disconnected;
     public string? LastError { get; private set; }
@@ -96,8 +98,14 @@ public sealed class OverlayWebSocketClient : IDisposable
         this.State = ConnectionState.Disconnected;
     }
 
-    public void RequestEndEncounter()
+    public void RequestEndEncounter(bool awaitFreshEncounter = false)
     {
+        if (awaitFreshEncounter)
+        {
+            this.clearedTotalDamage = this.CurrentEncounter?.TotalDamage ?? this.lastObservedTotalDamage;
+            this.awaitingFreshEncounter = true;
+        }
+
         this.CurrentEncounter = null;
         this.lastObservedTotalDamage = -1;
         this.lastDamageChangedAt = DateTimeOffset.MinValue;
@@ -264,6 +272,18 @@ public sealed class OverlayWebSocketClient : IDisposable
             var encDps = GetDouble(encProp, "ENCDPS");
             var totalDamage = (long)GetDouble(encProp, "damage");
             var isActive = root.TryGetProperty("isActive", out var activeProp) && ParseBool(activeProp);
+
+            if (this.awaitingFreshEncounter)
+            {
+                // Ignore stale/ended echoes of the wiped or reset pull until a genuinely new active pull begins.
+                if (!isActive || totalDamage <= 0 || totalDamage == this.clearedTotalDamage)
+                {
+                    return;
+                }
+
+                this.awaitingFreshEncounter = false;
+                this.clearedTotalDamage = -1;
+            }
 
             var combatants = new List<CombatantData>();
             if (root.TryGetProperty("Combatant", out var combProp) && combProp.ValueKind == JsonValueKind.Object)

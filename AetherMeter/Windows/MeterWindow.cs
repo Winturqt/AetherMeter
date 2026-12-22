@@ -169,6 +169,7 @@ public sealed class MeterWindow : Window
         if (this.lastLiveEnrichedEncounter != null)
         {
             this.historyStore.Archive(this.lastLiveEnrichedEncounter, this.deathRecapTracker.SnapshotAllDeaths());
+            this.lastLiveEnrichedEncounter = null;
         }
     }
 
@@ -326,7 +327,12 @@ public sealed class MeterWindow : Window
 
         if (!isHistorical && !this.config.TestMode && encounter.TotalDamage > 0 && sorted.Count > 0)
         {
-            this.lastLiveEnrichedEncounter = encounter with { Combatants = sorted.ToArray() };
+            var resolvedTitle = ResolveEncounterTitle(encounter.Title);
+            this.lastLiveEnrichedEncounter = encounter with
+            {
+                Title = resolvedTitle,
+                Combatants = sorted.ToArray(),
+            };
         }
 
         double totalMetricSum = 0d;
@@ -399,7 +405,10 @@ public sealed class MeterWindow : Window
 
         ImGui.SetCursorPosX(ImGui.GetCursorPosX() + 14f);
 
-        var title = encounter?.Title ?? "AetherMeter";
+        var rawTitle = encounter?.Title ?? "AetherMeter";
+        var title = encounter != null && !this.config.TestMode && !isViewingHistory
+            ? ResolveEncounterTitle(rawTitle)
+            : rawTitle;
         var duration = encounter?.Duration ?? "00:00";
         var totalDpsText = encounter != null && encounter.EncounterDps > 0
             ? FormatDps(encounter.EncounterDps, this.config.RoundDpsToThousands)
@@ -413,11 +422,14 @@ public sealed class MeterWindow : Window
         var cfgBtnWidth = Math.Max(18f, ImGui.CalcTextSize("*").X + framePadX);
         var resetBtnWidth = Math.Max(18f, ImGui.CalcTextSize("R").X + framePadX);
         var showReset = !this.config.TestMode;
+        var showClear = !this.config.TestMode;
+        var clearBtnWidth = ImGui.CalcTextSize("x").X + 6f;
+        var clearBtnReserve = showClear ? clearBtnWidth + 4f : 0f;
         var buttonGap = 4f;
         var buttonReserve = (showReset ? resetBtnWidth + buttonGap : 0f)
             + metricBtnWidth + cfgBtnWidth + (buttonGap * 2f) + 4f;
         var contentRight = ImGui.GetWindowContentRegionMax().X;
-        var maxTitleWidth = Math.Max(24f, availWidth - rightTextWidth - buttonReserve - 20f);
+        var maxTitleWidth = Math.Max(24f, availWidth - rightTextWidth - buttonReserve - clearBtnReserve - 20f);
 
         var theme = ThemePresets.Get(this.config.Theme);
         var titlePrefix = isViewingHistory ? $"#{this.selectedHistoryPullNumber} " : string.Empty;
@@ -441,6 +453,36 @@ public sealed class MeterWindow : Window
 
         ImGui.PopStyleVar(1);
         ImGui.PopStyleColor(4);
+
+        if (showClear)
+        {
+            ImGui.SameLine(0f, 3f);
+            var hasHistory = this.historyStore.Count > 0;
+            var clearTextCol = hasHistory
+                ? new Vector4(theme.SubtleText.X, theme.SubtleText.Y, theme.SubtleText.Z, 0.85f)
+                : new Vector4(theme.SubtleText.X, theme.SubtleText.Y, theme.SubtleText.Z, 0.40f);
+            ImGui.PushStyleColor(ImGuiCol.Button, Vector4.Zero);
+            ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.92f, 0.28f, 0.30f, 0.24f));
+            ImGui.PushStyleColor(ImGuiCol.ButtonActive, new Vector4(0.92f, 0.28f, 0.30f, 0.38f));
+            ImGui.PushStyleColor(ImGuiCol.Text, clearTextCol);
+            ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(3f, 0f));
+
+            if (ImGui.Button("x##AetherMeterClearHistory"))
+            {
+                this.historyStore.Clear();
+                this.selectedHistoryPullNumber = null;
+                this.activeHistoricalEntry = null;
+            }
+
+            if (ImGui.IsItemHovered())
+            {
+                var countNote = hasHistory ? $" ({this.historyStore.Count} saved)" : string.Empty;
+                ImGui.SetTooltip($"Clear Encounters{countNote}");
+            }
+
+            ImGui.PopStyleVar(1);
+            ImGui.PopStyleColor(4);
+        }
 
         DrawHistoryPopup();
 
@@ -550,6 +592,66 @@ public sealed class MeterWindow : Window
         return this.cachedEncounter;
     }
 
+    private string ResolveEncounterTitle(string? rawTitle)
+    {
+        var isDungeon = false;
+        string? dutyName = null;
+        string? placeName = null;
+
+        if (this.territorySheet != null)
+        {
+            var territoryId = this.clientState.TerritoryType;
+            if (territoryId != 0 && this.territorySheet.TryGetRow(territoryId, out var row))
+            {
+                var cfc = row.ContentFinderCondition.ValueNullable;
+                // ContentType 2 = Dungeons, TerritoryIntendedUse 3 = Dungeon instance.
+                isDungeon = cfc?.ContentType.RowId == 2 || row.TerritoryIntendedUse.RowId == 3;
+                dutyName = cfc?.Name.ExtractText();
+                placeName = row.PlaceName.ValueNullable?.Name.ExtractText();
+            }
+        }
+
+        // Dungeons: always label by the dungeon name rather than trash mobs.
+        if (isDungeon)
+        {
+            if (!string.IsNullOrWhiteSpace(dutyName))
+            {
+                return dutyName;
+            }
+
+            if (!string.IsNullOrWhiteSpace(placeName))
+            {
+                return placeName;
+            }
+        }
+
+        // Savage raids, Extremes, Ultimates, Trials, Normal/Alliance Raids, and overworld:
+        // default to the boss / most-damaged target name.
+        var bossOrTarget = this.nativeParser.PrimaryTargetName;
+        if (!string.IsNullOrWhiteSpace(bossOrTarget))
+        {
+            return bossOrTarget;
+        }
+
+        if (!string.IsNullOrWhiteSpace(rawTitle) &&
+            !string.Equals(rawTitle.Trim(), "Encounter", StringComparison.OrdinalIgnoreCase))
+        {
+            return rawTitle.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(dutyName))
+        {
+            return dutyName;
+        }
+
+        if (!string.IsNullOrWhiteSpace(placeName))
+        {
+            return placeName;
+        }
+
+        return "Encounter";
+    }
+
     private EncounterData? ResolveSelectedEncounter(EncounterData? liveEncounter)
     {
         if (this.config.TestMode || this.selectedHistoryPullNumber == null)
@@ -582,7 +684,7 @@ public sealed class MeterWindow : Window
 
         var isLive = this.selectedHistoryPullNumber == null;
         var liveLabel = this.cachedEncounter != null
-            ? $"Live — {this.cachedEncounter.Title} ({this.cachedEncounter.Duration})"
+            ? $"Live — {ResolveEncounterTitle(this.cachedEncounter.Title)} ({this.cachedEncounter.Duration})"
             : "Live (Current Encounter)";
 
         if (ImGui.Selectable(liveLabel, isLive))
