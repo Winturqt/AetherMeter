@@ -46,6 +46,16 @@ public sealed class Configuration : IPluginConfiguration
     public bool UseCustomSprites { get; set; } = true;
     public string CustomSpritesPath { get; set; } = string.Empty;
     public string TestModePreviewJob { get; set; } = "PLD";
+
+    // Cactbot (WebView2 Overlay)
+    public bool CactbotEnabled { get; set; } = false;
+    public bool CactbotLocked { get; set; } = false;
+    public string CactbotOverlayUrl { get; set; } = "https://overlayplugin.github.io/cactbot/ui/raidboss/raidboss.html";
+    public string CactbotConfigUrl { get; set; } = "https://overlayplugin.github.io/cactbot/ui/config/config.html";
+    public int CactbotX { get; set; } = 120;
+    public int CactbotY { get; set; } = 120;
+    public int CactbotWidth { get; set; } = 520;
+    public int CactbotHeight { get; set; } = 420;
     public int MaxCombatants { get; set; } = 8;
     public float BarHeight { get; set; } = 24f;
     public float BarSpacing { get; set; } = 3f;

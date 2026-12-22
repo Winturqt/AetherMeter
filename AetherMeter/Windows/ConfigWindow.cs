@@ -13,6 +13,7 @@ public sealed class ConfigWindow : Window
     private readonly NativeCombatParser nativeParser;
     private readonly OverlayWebSocketClient wsClient;
     private readonly JobSpriteManager jobSpriteManager;
+    private readonly CactbotOverlayManager cactbotManager;
     private readonly Action resetEncounterAction;
 
     public ConfigWindow(
@@ -20,6 +21,7 @@ public sealed class ConfigWindow : Window
         NativeCombatParser nativeParser,
         OverlayWebSocketClient wsClient,
         JobSpriteManager jobSpriteManager,
+        CactbotOverlayManager cactbotManager,
         Action resetEncounterAction)
         : base("AetherMeter Settings###AetherMeterConfig")
     {
@@ -27,6 +29,7 @@ public sealed class ConfigWindow : Window
         this.nativeParser = nativeParser;
         this.wsClient = wsClient;
         this.jobSpriteManager = jobSpriteManager;
+        this.cactbotManager = cactbotManager;
         this.resetEncounterAction = resetEncounterAction;
 
         this.SizeConstraints = new WindowSizeConstraints
@@ -61,6 +64,12 @@ public sealed class ConfigWindow : Window
         if (ImGui.BeginTabItem("Data Source"))
         {
             DrawDataSourceTab();
+            ImGui.EndTabItem();
+        }
+
+        if (ImGui.BeginTabItem("Cactbot"))
+        {
+            DrawCactbotTab();
             ImGui.EndTabItem();
         }
 
@@ -143,7 +152,9 @@ public sealed class ConfigWindow : Window
         ImGui.BulletText("/am config           - Open this settings window");
         ImGui.BulletText("/am test             - Toggle Test Mode");
         ImGui.BulletText("/am lock             - Toggle window position/size lock");
-        ImGui.BulletText("/am reset            - Reset native encounter");
+        ImGui.BulletText("/am reset            - Reset encounter");
+        ImGui.BulletText("/am cactbot          - Toggle Cactbot overlay");
+        ImGui.BulletText("/am cactbot config   - Open Cactbot Config window");
 
         if (changed)
         {
@@ -521,6 +532,90 @@ public sealed class ConfigWindow : Window
             {
                 // Ignore browser open failures.
             }
+        }
+    }
+
+    private void DrawCactbotTab()
+    {
+        var changed = false;
+
+        var cactbotEnabled = this.config.CactbotEnabled;
+        if (ImGui.Checkbox("Enable Cactbot Raidboss Overlay", ref cactbotEnabled))
+        {
+            this.config.CactbotEnabled = cactbotEnabled;
+            this.cactbotManager.SetOverlayEnabled(cactbotEnabled);
+            changed = true;
+        }
+
+        var cactbotLocked = this.config.CactbotLocked;
+        if (ImGui.Checkbox("Lock Cactbot Overlay (Click-Through)", ref cactbotLocked))
+        {
+            this.config.CactbotLocked = cactbotLocked;
+            this.cactbotManager.SetOverlayLocked(cactbotLocked);
+            changed = true;
+        }
+
+        if (ImGui.IsItemHovered())
+        {
+            ImGui.SetTooltip("Uncheck to drag/resize the Cactbot overlay window. Check to make it borderless and click-through.");
+        }
+
+        ImGui.Spacing();
+
+        if (ImGui.Button("Open Cactbot Config"))
+        {
+            this.cactbotManager.OpenCactbotConfig();
+        }
+
+        ImGui.SameLine();
+
+        if (ImGui.Button("Reload Overlay"))
+        {
+            this.cactbotManager.ReloadOverlay();
+        }
+
+        if (!string.IsNullOrWhiteSpace(this.cactbotManager.LastError))
+        {
+            ImGui.Spacing();
+            ImGui.TextColored(new Vector4(0.95f, 0.40f, 0.40f, 1f), this.cactbotManager.LastError);
+        }
+
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Spacing();
+
+        var overlayUrl = this.config.CactbotOverlayUrl;
+        if (ImGui.InputText("Overlay URL", ref overlayUrl, 512))
+        {
+            this.config.CactbotOverlayUrl = overlayUrl;
+            changed = true;
+        }
+
+        var configUrl = this.config.CactbotConfigUrl;
+        if (ImGui.InputText("Config URL", ref configUrl, 512))
+        {
+            this.config.CactbotConfigUrl = configUrl;
+            changed = true;
+        }
+
+        if (ImGui.Button("Reset URLs to Default"))
+        {
+            this.config.CactbotOverlayUrl = "https://overlayplugin.github.io/cactbot/ui/raidboss/raidboss.html";
+            this.config.CactbotConfigUrl = "https://overlayplugin.github.io/cactbot/ui/config/config.html";
+            changed = true;
+        }
+
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Spacing();
+        ImGui.TextWrapped(
+            "Uses Windows Edge WebView2 (lightweight, no bundled Chromium). " +
+            "Requires FFXIV in Borderless Windowed mode and IINACT (or ACT OverlayPlugin WSServer) running on your configured WebSocket URL " +
+            $"({this.config.WebSocketUrl}) so Cactbot receives live combat events and saves its config.");
+
+        if (changed)
+        {
+            this.config.Save();
         }
     }
 }

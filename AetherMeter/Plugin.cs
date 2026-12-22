@@ -19,6 +19,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly NativeCombatParser nativeParser;
     private readonly OverlayWebSocketClient wsClient;
     private readonly JobSpriteManager jobSpriteManager;
+    private readonly CactbotOverlayManager cactbotManager;
     private readonly WindowSystem windowSystem = new("AetherMeter");
     private readonly MeterWindow meterWindow;
     private readonly ConfigWindow configWindow;
@@ -77,7 +78,13 @@ public sealed class Plugin : IDalamudPlugin
             this.jobSpriteManager.ReloadCustomSprites(this.configuration.CustomSpritesPath);
         }
 
-        this.configWindow = new ConfigWindow(this.configuration, this.nativeParser, this.wsClient, this.jobSpriteManager, ResetEncounter);
+        this.cactbotManager = new CactbotOverlayManager(this.configuration, log, this.pluginInterface.ConfigDirectory.FullName);
+        if (this.configuration.CactbotEnabled)
+        {
+            this.cactbotManager.SetOverlayEnabled(true);
+        }
+
+        this.configWindow = new ConfigWindow(this.configuration, this.nativeParser, this.wsClient, this.jobSpriteManager, this.cactbotManager, ResetEncounter);
         this.meterWindow = new MeterWindow(
             this.configuration,
             this.nativeParser,
@@ -95,7 +102,7 @@ public sealed class Plugin : IDalamudPlugin
 
         var commandInfo = new CommandInfo(OnCommand)
         {
-            HelpMessage = "Toggle AetherMeter. Subcommands: config, test, lock, reset",
+            HelpMessage = "Toggle AetherMeter. Subcommands: config, test, lock, reset, cactbot, cactbot config",
         };
 
         this.commandManager.AddHandler(PrimaryCommand, commandInfo);
@@ -129,6 +136,17 @@ public sealed class Plugin : IDalamudPlugin
 
             case "reset":
                 ResetEncounter();
+                break;
+
+            case "cactbot":
+                this.configuration.CactbotEnabled = !this.configuration.CactbotEnabled;
+                this.configuration.Save();
+                this.cactbotManager.SetOverlayEnabled(this.configuration.CactbotEnabled);
+                break;
+
+            case "cactbot config":
+            case "cactbot cfg":
+                this.cactbotManager.OpenCactbotConfig();
                 break;
 
             default:
@@ -169,6 +187,7 @@ public sealed class Plugin : IDalamudPlugin
         this.commandManager.RemoveHandler(ShortCommand);
 
         this.windowSystem.RemoveAllWindows();
+        this.cactbotManager.Dispose();
         this.nativeParser.Dispose();
         this.wsClient.Dispose();
     }
