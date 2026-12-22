@@ -19,21 +19,34 @@ public readonly record struct RaidBuffInfo(
 
     /// <summary>
     /// Computes the true multiplicative expected damage multiplier for this buff
-    /// using the player's self-calibrated unbuffed Crit/DH rates.
+    /// using the player's self-calibrated unbuffed Crit/DH rates, accounting for
+    /// FFXIV Patch 6.2+ guaranteed Auto-Crit and Auto-Direct Hit scaling.
     /// </summary>
     public double GetMultiplier(
         double? damageBonusOverride = null,
         double baseCritRate = DefaultCritRate,
         double baseCritExtraDamage = DefaultCritExtraDamage,
-        double baseDhRate = DefaultDhRate)
+        double baseDhRate = DefaultDhRate,
+        bool isAutoCrit = false,
+        bool isAutoDh = false)
     {
         var dmgBonus = damageBonusOverride ?? this.DamageBonus;
-        var critMult = this.CritRateBonus > 0d
-            ? (1d + (Math.Min(1d, baseCritRate + this.CritRateBonus) * baseCritExtraDamage)) / (1d + (baseCritRate * baseCritExtraDamage))
-            : 1d;
-        var dhMult = this.DirectHitRateBonus > 0d
-            ? (1d + (Math.Min(1d, baseDhRate + this.DirectHitRateBonus) * DhExtraDamage)) / (1d + (baseDhRate * DhExtraDamage))
-            : 1d;
+
+        double critMult = 1d;
+        if (this.CritRateBonus > 0d)
+        {
+            critMult = isAutoCrit
+                ? 1d + (this.CritRateBonus * baseCritExtraDamage)
+                : (1d + (Math.Min(1d, baseCritRate + this.CritRateBonus) * baseCritExtraDamage)) / (1d + (baseCritRate * baseCritExtraDamage));
+        }
+
+        double dhMult = 1d;
+        if (this.DirectHitRateBonus > 0d)
+        {
+            dhMult = isAutoDh
+                ? 1d + (this.DirectHitRateBonus * DhExtraDamage)
+                : (1d + (Math.Min(1d, baseDhRate + this.DirectHitRateBonus) * DhExtraDamage)) / (1d + (baseDhRate * DhExtraDamage));
+        }
 
         return (1d + dmgBonus) * critMult * dhMult;
     }
@@ -77,6 +90,43 @@ public static class RaidBuffTable
         [638]  = new("Vulnerability Up",  0.05, 0.00, 0.00, IsSingleTarget: false, IsEnemyDebuff: true),
     };
 
+    // Player statuses that guarantee Auto-Crit / Auto-DH on the next weaponskill/spell.
+    public static readonly HashSet<uint> AutoCritStatuses = [116, 851, 1177]; // Life Surge, Reassembled, Inner Release
+    public static readonly HashSet<uint> AutoDhStatuses = [851, 1177];        // Reassembled, Inner Release
+
+    // Actions that are inherently guaranteed Auto-Crit (and optionally Auto-DH).
+    public static readonly HashSet<string> AutoCritActions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Inner Chaos",
+        "Chaotic Cyclone",
+        "Primal Rend",
+        "Primal Ruination",
+        "Midare Setsugekka",
+        "Kaeshi: Setsugekka",
+        "Ogi Namikiri",
+        "Kaeshi: Namikiri",
+        "Tendo Setsugekka",
+        "Tendo Kaeshi Setsugekka",
+        "Starfall Dance",
+        "Hammer Stamp",
+        "Hammer Brush",
+        "Polishing Hammer",
+        "Bootshine",
+        "Leaping Opo",
+    };
+
+    public static readonly HashSet<string> AutoDhActions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Inner Chaos",
+        "Chaotic Cyclone",
+        "Primal Rend",
+        "Primal Ruination",
+        "Starfall Dance",
+        "Hammer Stamp",
+        "Hammer Brush",
+        "Polishing Hammer",
+    };
+
     public static double ResolveMultiplier(
         uint statusId,
         ushort statusParam,
@@ -84,29 +134,31 @@ public static class RaidBuffTable
         JobRole targetRole,
         double baseCritRate = RaidBuffInfo.DefaultCritRate,
         double baseCritExtraDamage = RaidBuffInfo.DefaultCritExtraDamage,
-        double baseDhRate = RaidBuffInfo.DefaultDhRate)
+        double baseDhRate = RaidBuffInfo.DefaultDhRate,
+        bool isAutoCrit = false,
+        bool isAutoDh = false)
     {
         // Radiant Finale scales by coda count stored in status.Param (1 = 2%, 2 = 4%, 3 = 6%).
         if (statusId is 2964 or 2722)
         {
             var codas = Math.Clamp((int)statusParam, 1, 3);
-            return info.GetMultiplier(codas * 0.02d, baseCritRate, baseCritExtraDamage, baseDhRate);
+            return info.GetMultiplier(codas * 0.02d, baseCritRate, baseCritExtraDamage, baseDhRate, isAutoCrit, isAutoDh);
         }
 
         // The Balance: +6% for Tank/Melee DPS, +3% for Healer/Ranged/Caster.
         if (statusId is 3887 or 1882)
         {
             var isMeleeOrTank = targetRole is JobRole.Tank or JobRole.MeleeDps;
-            return info.GetMultiplier(isMeleeOrTank ? 0.06d : 0.03d, baseCritRate, baseCritExtraDamage, baseDhRate);
+            return info.GetMultiplier(isMeleeOrTank ? 0.06d : 0.03d, baseCritRate, baseCritExtraDamage, baseDhRate, isAutoCrit, isAutoDh);
         }
 
         // The Spear: +6% for Healer/Ranged/Caster, +3% for Tank/Melee DPS.
         if (statusId is 3889 or 1885)
         {
             var isRangedOrHealer = targetRole is JobRole.Healer or JobRole.PhysicalRanged or JobRole.MagicalRanged;
-            return info.GetMultiplier(isRangedOrHealer ? 0.06d : 0.03d, baseCritRate, baseCritExtraDamage, baseDhRate);
+            return info.GetMultiplier(isRangedOrHealer ? 0.06d : 0.03d, baseCritRate, baseCritExtraDamage, baseDhRate, isAutoCrit, isAutoDh);
         }
 
-        return info.GetMultiplier(null, baseCritRate, baseCritExtraDamage, baseDhRate);
+        return info.GetMultiplier(null, baseCritRate, baseCritExtraDamage, baseDhRate, isAutoCrit, isAutoDh);
     }
 }

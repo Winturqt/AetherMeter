@@ -260,7 +260,9 @@ public sealed class MeterWindow : Window
 
         var mode = this.config.MetricMode;
         var sorted = new List<CombatantData>(encounter.Combatants.Count);
-        double totalMetricSum = 0d;
+        var appliedNativeRatios = false;
+        double rawDpsSum = 0d;
+        double rdpsSum = 0d;
 
         for (var i = 0; i < encounter.Combatants.Count; i++)
         {
@@ -270,19 +272,37 @@ public sealed class MeterWindow : Window
                 Math.Abs(c.Rdps - c.Dps) < 0.01d &&
                 Math.Abs(c.Adps - c.Dps) < 0.01d)
             {
-                var (rdpsDelta, adpsDelta) = this.nativeParser.GetLiveBuffDpsDeltas(c.Name, c.IsSelf);
-                if (Math.Abs(rdpsDelta) > 0.01d || Math.Abs(adpsDelta) > 0.01d)
+                var (rdpsRatio, adpsRatio, hasData) = this.nativeParser.GetLiveBuffRatios(c.Name, c.IsSelf);
+                if (hasData)
                 {
+                    appliedNativeRatios = true;
                     c = c with
                     {
-                        Rdps = Math.Max(0d, c.Dps + rdpsDelta),
-                        Adps = Math.Max(0d, c.Dps + adpsDelta),
+                        Rdps = Math.Max(0d, c.Dps * rdpsRatio),
+                        Adps = Math.Max(0d, c.Dps * adpsRatio),
                     };
                 }
             }
 
+            rawDpsSum += Math.Max(0d, c.Dps);
+            rdpsSum += Math.Max(0d, c.Rdps);
             sorted.Add(c);
-            totalMetricSum += Math.Max(0d, c.GetMetricValue(mode));
+        }
+
+        // Preserve strict party rDPS conservation (sum of rDPS == sum of raw DPS) when scaling IINACT data.
+        if (appliedNativeRatios && rawDpsSum > 0d && rdpsSum > 0d && Math.Abs(rdpsSum - rawDpsSum) > 0.5d)
+        {
+            var norm = rawDpsSum / rdpsSum;
+            for (var i = 0; i < sorted.Count; i++)
+            {
+                sorted[i] = sorted[i] with { Rdps = sorted[i].Rdps * norm };
+            }
+        }
+
+        double totalMetricSum = 0d;
+        for (var i = 0; i < sorted.Count; i++)
+        {
+            totalMetricSum += Math.Max(0d, sorted[i].GetMetricValue(mode));
         }
 
         sorted.Sort((a, b) => b.GetMetricValue(mode).CompareTo(a.GetMetricValue(mode)));

@@ -140,31 +140,31 @@ public sealed unsafe class NativeCombatParser : IDisposable
         }
     }
 
-    public (double RdpsDelta, double AdpsDelta) GetLiveBuffDpsDeltas(string playerName, bool isSelf)
+    /// <summary>
+    /// Returns dimensionless (RdpsRatio, AdpsRatio) = (RdpsDamage / Damage, AdpsDamage / Damage)
+    /// so IINACT WebSocket mode can apply live raid-buff attribution without any encounter-timer mismatch.
+    /// </summary>
+    public (double RdpsRatio, double AdpsRatio, bool HasData) GetLiveBuffRatios(string playerName, bool isSelf)
     {
         lock (this.sync)
         {
-            if (this.encounterStart == null)
-            {
-                return (0d, 0d);
-            }
-
-            var now = DateTimeOffset.UtcNow;
-            var lastHit = this.lastDamageTime ?? now;
-            var isActive = (now - lastHit).TotalSeconds <= Math.Max(5, this.InactivityResetSeconds);
-            var elapsedSeconds = Math.Max(1d, ((isActive ? now : lastHit) - this.encounterStart.Value).TotalSeconds);
-
             foreach (var c in this.combatants.Values)
             {
                 if ((isSelf && c.IsSelf) || (!isSelf && string.Equals(c.Name, playerName, StringComparison.OrdinalIgnoreCase)))
                 {
-                    var rdpsDelta = (c.RdpsDamage - c.Damage) / elapsedSeconds;
-                    var adpsDelta = (c.AdpsDamage - c.Damage) / elapsedSeconds;
-                    return (rdpsDelta, adpsDelta);
+                    if (c.Damage <= 0)
+                    {
+                        return (1d, 1d, false);
+                    }
+
+                    return (
+                        Math.Max(0d, c.RdpsDamage) / c.Damage,
+                        Math.Max(0d, c.AdpsDamage) / c.Damage,
+                        true);
                 }
             }
 
-            return (0d, 0d);
+            return (1d, 1d, false);
         }
     }
 
@@ -644,10 +644,24 @@ public sealed unsafe class NativeCombatParser : IDisposable
             }
         }
 
+        var isAutoCrit = !string.IsNullOrEmpty(actionName) && RaidBuffTable.AutoCritActions.Contains(actionName);
+        var isAutoDh = !string.IsNullOrEmpty(actionName) && RaidBuffTable.AutoDhActions.Contains(actionName);
+
+        foreach (var status in player.StatusList)
+        {
+            if (status.StatusId == 0)
+            {
+                continue;
+            }
+
+            if (RaidBuffTable.AutoCritStatuses.Contains(status.StatusId)) isAutoCrit = true;
+            if (RaidBuffTable.AutoDhStatuses.Contains(status.StatusId)) isAutoDh = true;
+        }
+
         List<(IPlayerCharacter Owner, double Mult, bool IsSingleTarget)>? activeBuffs = null;
         double combinedMultiplier = 1d;
-        var hasCritBuff = false;
-        var hasDhBuff = false;
+        var hasCritBuff = isAutoCrit;
+        var hasDhBuff = isAutoDh;
 
         foreach (var status in player.StatusList)
         {
@@ -682,7 +696,9 @@ public sealed unsafe class NativeCombatParser : IDisposable
                 attackerRole,
                 estCritRate,
                 estCritExtraDmg,
-                estDhRate);
+                estDhRate,
+                isAutoCrit,
+                isAutoDh);
             if (mult <= 1d)
             {
                 continue;
@@ -728,7 +744,9 @@ public sealed unsafe class NativeCombatParser : IDisposable
                     attackerRole,
                     estCritRate,
                     estCritExtraDmg,
-                    estDhRate);
+                    estDhRate,
+                    isAutoCrit,
+                    isAutoDh);
                 if (mult <= 1d)
                 {
                     continue;
