@@ -17,6 +17,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly ICommandManager commandManager;
     private readonly Configuration configuration;
     private readonly DeathRecapTracker deathRecapTracker;
+    private readonly EncounterHistoryStore historyStore;
     private readonly NativeCombatParser nativeParser;
     private readonly OverlayWebSocketClient wsClient;
     private readonly JobSpriteManager jobSpriteManager;
@@ -57,6 +58,7 @@ public sealed class Plugin : IDalamudPlugin
         }
 
         this.deathRecapTracker = new DeathRecapTracker(framework, objectTable, partyList);
+        this.historyStore = new EncounterHistoryStore();
         this.nativeParser = new NativeCombatParser(gameInteropProvider, objectTable, partyList, dataManager, this.deathRecapTracker, log)
         {
             PartyAndSelfOnly = this.configuration.NativePartyAndSelfOnly,
@@ -97,13 +99,14 @@ public sealed class Plugin : IDalamudPlugin
             this.wsClient,
             this.jobSpriteManager,
             this.deathRecapTracker,
+            this.historyStore,
             condition,
             clientState,
             dataManager,
             textureProvider,
             () => this.configWindow.IsOpen = true,
             ResetEncounter,
-            (name, job, isSelf) => this.deathRecapWindow.OpenForPlayer(name, job, isSelf));
+            (name, job, isSelf, histDeaths, pullNum) => this.deathRecapWindow.OpenForPlayer(name, job, isSelf, histDeaths, pullNum));
 
         this.meterWindow.IsOpen = true;
 
@@ -173,6 +176,7 @@ public sealed class Plugin : IDalamudPlugin
 
     private void ResetEncounter()
     {
+        this.meterWindow.ArchiveCurrentBeforeReset();
         this.nativeParser.ResetEncounter();
         if (this.configuration.DataSource == CombatDataSource.OverlayWebSocket)
         {

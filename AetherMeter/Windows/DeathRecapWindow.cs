@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Numerics;
 using AetherMeter.Services;
 using Dalamud.Bindings.ImGui;
@@ -14,6 +15,7 @@ public sealed class DeathRecapWindow : Window
     private string targetPlayerName = string.Empty;
     private string targetPlayerJob = string.Empty;
     private bool targetIsSelf;
+    private IReadOnlyList<DeathRecord>? historicalDeathsOverride;
 
     public DeathRecapWindow(Configuration config, DeathRecapTracker deathRecapTracker)
         : base("Death Recap###AetherMeterDeathRecap")
@@ -31,14 +33,16 @@ public sealed class DeathRecapWindow : Window
         this.SizeCondition = ImGuiCond.FirstUseEver;
     }
 
-    public void OpenForPlayer(string playerName, string job, bool isSelf)
+    public void OpenForPlayer(string playerName, string job, bool isSelf, IReadOnlyList<DeathRecord>? historicalDeaths = null, int? pullNumber = null)
     {
         this.targetPlayerName = playerName;
         this.targetPlayerJob = job;
         this.targetIsSelf = isSelf;
+        this.historicalDeathsOverride = historicalDeaths;
+        var pullSuffix = pullNumber != null ? $" [Pull #{pullNumber}]" : string.Empty;
         this.WindowName = string.IsNullOrWhiteSpace(job)
-            ? $"Death Recap — {playerName}###AetherMeterDeathRecap"
-            : $"Death Recap — {playerName} ({job})###AetherMeterDeathRecap";
+            ? $"Death Recap — {playerName}{pullSuffix}###AetherMeterDeathRecap"
+            : $"Death Recap — {playerName} ({job}){pullSuffix}###AetherMeterDeathRecap";
         this.IsOpen = true;
     }
 
@@ -50,10 +54,11 @@ public sealed class DeathRecapWindow : Window
             return;
         }
 
-        var deaths = this.deathRecapTracker.GetDeathsForPlayer(
-            this.targetPlayerName,
-            this.targetIsSelf,
-            this.config.TestMode);
+        var deaths = this.historicalDeathsOverride
+            ?? this.deathRecapTracker.GetDeathsForPlayer(
+                this.targetPlayerName,
+                this.targetIsSelf,
+                this.config.TestMode);
 
         if (deaths.Count == 0)
         {

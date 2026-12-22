@@ -130,6 +130,23 @@ public sealed class DeathRecapTracker : IDisposable
         }
     }
 
+    public IReadOnlyDictionary<string, IReadOnlyList<DeathRecord>> SnapshotAllDeaths()
+    {
+        lock (this.sync)
+        {
+            var copy = new Dictionary<string, IReadOnlyList<DeathRecord>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (playerName, list) in this.deathsByPlayerName)
+            {
+                if (list.Count > 0)
+                {
+                    copy[playerName] = list.ToArray();
+                }
+            }
+
+            return copy;
+        }
+    }
+
     public void Clear()
     {
         lock (this.sync)

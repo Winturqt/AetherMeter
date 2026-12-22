@@ -21,15 +21,19 @@ public sealed class MeterWindow : Window
     private readonly OverlayWebSocketClient wsClient;
     private readonly JobSpriteManager jobSpriteManager;
     private readonly DeathRecapTracker deathRecapTracker;
+    private readonly EncounterHistoryStore historyStore;
     private readonly ICondition condition;
     private readonly IClientState clientState;
     private readonly ExcelSheet<LuminaTerritory>? territorySheet;
     private readonly ITextureProvider textureProvider;
     private readonly Action openConfigAction;
     private readonly Action resetEncounterAction;
-    private readonly Action<string, string, bool> openDeathRecapAction;
+    private readonly Action<string, string, bool, IReadOnlyList<DeathRecord>?, int?> openDeathRecapAction;
     private readonly EncounterData mockEncounter = MockEncounterFactory.CreateSample();
     private EncounterData? cachedEncounter;
+    private EncounterData? lastLiveEnrichedEncounter;
+    private HistoricalEncounter? activeHistoricalEntry;
+    private int? selectedHistoryPullNumber;
     private DateTimeOffset lastRefresh = DateTimeOffset.MinValue;
     private DateTimeOffset lastSeenLocalDamageAt = DateTimeOffset.MinValue;
     private DateTimeOffset lastSeenLocalCdhAt = DateTimeOffset.MinValue;
@@ -44,13 +48,14 @@ public sealed class MeterWindow : Window
         OverlayWebSocketClient wsClient,
         JobSpriteManager jobSpriteManager,
         DeathRecapTracker deathRecapTracker,
+        EncounterHistoryStore historyStore,
         ICondition condition,
         IClientState clientState,
         IDataManager dataManager,
         ITextureProvider textureProvider,
         Action openConfigAction,
         Action resetEncounterAction,
-        Action<string, string, bool> openDeathRecapAction)
+        Action<string, string, bool, IReadOnlyList<DeathRecord>?, int?> openDeathRecapAction)
         : base("AetherMeter###AetherMeterMain")
     {
         this.config = config;
@@ -58,6 +63,7 @@ public sealed class MeterWindow : Window
         this.wsClient = wsClient;
         this.jobSpriteManager = jobSpriteManager;
         this.deathRecapTracker = deathRecapTracker;
+        this.historyStore = historyStore;
         this.condition = condition;
         this.clientState = clientState;
         this.territorySheet = dataManager.GetExcelSheet<LuminaTerritory>();
@@ -158,9 +164,19 @@ public sealed class MeterWindow : Window
         ImGui.PopStyleVar(3);
     }
 
+    public void ArchiveCurrentBeforeReset()
+    {
+        if (this.lastLiveEnrichedEncounter != null)
+        {
+            this.historyStore.Archive(this.lastLiveEnrichedEncounter, this.deathRecapTracker.SnapshotAllDeaths());
+        }
+    }
+
     public void InvalidateCache()
     {
         this.cachedEncounter = null;
+        this.lastLiveEnrichedEncounter = null;
+        this.selectedHistoryPullNumber = null;
         this.lastRefresh = DateTimeOffset.MinValue;
         this.lastSelfCdhPct = null;
         this.cdhBurstUntil = DateTimeOffset.MinValue;
@@ -191,10 +207,17 @@ public sealed class MeterWindow : Window
         }
         else
         {
+            if (latestLocalDamage > this.lastSeenLocalDamageAt && this.selectedHistoryPullNumber != null)
+            {
+                // Auto-return to Live when a new attack lands while browsing history.
+                this.selectedHistoryPullNumber = null;
+            }
+
             this.lastSeenLocalDamageAt = latestLocalDamage;
         }
 
-        var encounter = GetDisplayEncounter();
+        var liveEncounter = GetDisplayEncounter();
+        var encounter = ResolveSelectedEncounter(liveEncounter);
 
         if (ImGui.BeginPopupContextWindow("AetherMeterContextMenu"))
         {
@@ -260,6 +283,7 @@ public sealed class MeterWindow : Window
 
         var mode = this.config.MetricMode;
         var sorted = new List<CombatantData>(encounter.Combatants.Count);
+        var isHistorical = this.selectedHistoryPullNumber != null;
         var appliedNativeRatios = false;
         double rawDpsSum = 0d;
         double rdpsSum = 0d;
@@ -267,7 +291,8 @@ public sealed class MeterWindow : Window
         for (var i = 0; i < encounter.Combatants.Count; i++)
         {
             var c = encounter.Combatants[i];
-            if (!this.config.TestMode &&
+            if (!isHistorical &&
+                !this.config.TestMode &&
                 this.config.DataSource == CombatDataSource.OverlayWebSocket &&
                 Math.Abs(c.Rdps - c.Dps) < 0.01d &&
                 Math.Abs(c.Adps - c.Dps) < 0.01d)
@@ -297,6 +322,11 @@ public sealed class MeterWindow : Window
             {
                 sorted[i] = sorted[i] with { Rdps = sorted[i].Rdps * norm };
             }
+        }
+
+        if (!isHistorical && !this.config.TestMode && encounter.TotalDamage > 0 && sorted.Count > 0)
+        {
+            this.lastLiveEnrichedEncounter = encounter with { Combatants = sorted.ToArray() };
         }
 
         double totalMetricSum = 0d;
@@ -348,18 +378,21 @@ public sealed class MeterWindow : Window
         var lineHeight = ImGui.GetTextLineHeight();
 
         // Status indicator dot
-        var dotColor = this.config.TestMode
-            ? new Vector4(0.95f, 0.72f, 0.22f, 1f)
-            : this.config.DataSource == CombatDataSource.NativeStandalone
-                ? (this.nativeParser.IsHookActive
-                    ? new Vector4(0.25f, 0.85f, 0.48f, 1f)
-                    : new Vector4(0.90f, 0.30f, 0.32f, 1f))
-                : this.wsClient.State switch
-                {
-                    ConnectionState.Connected => new Vector4(0.25f, 0.85f, 0.48f, 1f),
-                    ConnectionState.Connecting => new Vector4(0.35f, 0.70f, 0.98f, 1f),
-                    _ => new Vector4(0.90f, 0.30f, 0.32f, 1f),
-                };
+        var isViewingHistory = this.selectedHistoryPullNumber != null;
+        var dotColor = isViewingHistory
+            ? new Vector4(0.55f, 0.65f, 0.98f, 1f)
+            : this.config.TestMode
+                ? new Vector4(0.95f, 0.72f, 0.22f, 1f)
+                : this.config.DataSource == CombatDataSource.NativeStandalone
+                    ? (this.nativeParser.IsHookActive
+                        ? new Vector4(0.25f, 0.85f, 0.48f, 1f)
+                        : new Vector4(0.90f, 0.30f, 0.32f, 1f))
+                    : this.wsClient.State switch
+                    {
+                        ConnectionState.Connected => new Vector4(0.25f, 0.85f, 0.48f, 1f),
+                        ConnectionState.Connecting => new Vector4(0.35f, 0.70f, 0.98f, 1f),
+                        _ => new Vector4(0.90f, 0.30f, 0.32f, 1f),
+                    };
 
         var dotCenter = new Vector2(cursor.X + 4.5f, cursor.Y + (lineHeight * 0.5f));
         drawList.AddCircleFilled(dotCenter, 4f, ImGui.ColorConvertFloat4ToU32(dotColor));
@@ -387,8 +420,29 @@ public sealed class MeterWindow : Window
         var maxTitleWidth = Math.Max(24f, availWidth - rightTextWidth - buttonReserve - 20f);
 
         var theme = ThemePresets.Get(this.config.Theme);
-        var clippedTitle = TruncateText(title, maxTitleWidth);
-        ImGui.TextColored(theme.HeaderText, clippedTitle);
+        var titlePrefix = isViewingHistory ? $"#{this.selectedHistoryPullNumber} " : string.Empty;
+        var clippedTitle = TruncateText(titlePrefix + title, Math.Max(24f, maxTitleWidth));
+
+        ImGui.PushStyleColor(ImGuiCol.Button, Vector4.Zero);
+        ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(1f, 1f, 1f, 0.12f));
+        ImGui.PushStyleColor(ImGuiCol.ButtonActive, new Vector4(1f, 1f, 1f, 0.20f));
+        ImGui.PushStyleColor(ImGuiCol.Text, theme.HeaderText);
+        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(2f, 0f));
+
+        if (ImGui.Button($"{clippedTitle}##AetherMeterHistoryBtn"))
+        {
+            ImGui.OpenPopup("AetherMeterHistoryPopup");
+        }
+
+        if (ImGui.IsItemHovered())
+        {
+            ImGui.SetTooltip($"Switch between Live and previous encounters ({this.historyStore.Count} saved)");
+        }
+
+        ImGui.PopStyleVar(1);
+        ImGui.PopStyleColor(4);
+
+        DrawHistoryPopup();
 
         var rightStartX = contentRight - rightTextWidth - buttonReserve;
         ImGui.SameLine(Math.Max(ImGui.GetCursorPosX() + 6f, rightStartX));
@@ -469,14 +523,104 @@ public sealed class MeterWindow : Window
 
         if ((now - this.lastRefresh).TotalSeconds >= effectiveInterval)
         {
-            this.cachedEncounter = this.config.DataSource == CombatDataSource.NativeStandalone
+            var next = this.config.DataSource == CombatDataSource.NativeStandalone
                 ? this.nativeParser.GetSnapshot()
                 : this.wsClient.CurrentEncounter;
+
+            // Detect when a new encounter begins (damage or duration dropped/reset) and archive the previous pull!
+            if (this.lastLiveEnrichedEncounter != null &&
+                next != null &&
+                (next.TotalDamage < this.lastLiveEnrichedEncounter.TotalDamage ||
+                 next.DurationSeconds < this.lastLiveEnrichedEncounter.DurationSeconds))
+            {
+                this.historyStore.Archive(this.lastLiveEnrichedEncounter, this.deathRecapTracker.SnapshotAllDeaths());
+                this.lastLiveEnrichedEncounter = null;
+            }
+            else if (this.lastLiveEnrichedEncounter != null && next == null)
+            {
+                this.historyStore.Archive(this.lastLiveEnrichedEncounter, this.deathRecapTracker.SnapshotAllDeaths());
+                this.lastLiveEnrichedEncounter = null;
+            }
+
+            this.cachedEncounter = next;
             this.lastRefresh = now;
             UpdateJobAnimStateFromEncounter(this.cachedEncounter, now);
         }
 
         return this.cachedEncounter;
+    }
+
+    private EncounterData? ResolveSelectedEncounter(EncounterData? liveEncounter)
+    {
+        if (this.config.TestMode || this.selectedHistoryPullNumber == null)
+        {
+            this.activeHistoricalEntry = null;
+            return liveEncounter;
+        }
+
+        var items = this.historyStore.GetAll();
+        for (var i = 0; i < items.Count; i++)
+        {
+            if (items[i].PullNumber == this.selectedHistoryPullNumber.Value)
+            {
+                this.activeHistoricalEntry = items[i];
+                return items[i].Encounter;
+            }
+        }
+
+        this.activeHistoricalEntry = null;
+        this.selectedHistoryPullNumber = null;
+        return liveEncounter;
+    }
+
+    private void DrawHistoryPopup()
+    {
+        if (!ImGui.BeginPopup("AetherMeterHistoryPopup"))
+        {
+            return;
+        }
+
+        var isLive = this.selectedHistoryPullNumber == null;
+        var liveLabel = this.cachedEncounter != null
+            ? $"Live — {this.cachedEncounter.Title} ({this.cachedEncounter.Duration})"
+            : "Live (Current Encounter)";
+
+        if (ImGui.Selectable(liveLabel, isLive))
+        {
+            this.selectedHistoryPullNumber = null;
+        }
+
+        var entries = this.historyStore.GetAll();
+        if (entries.Count > 0)
+        {
+            ImGui.Separator();
+            for (var i = 0; i < entries.Count; i++)
+            {
+                var h = entries[i];
+                var timeStr = h.RecordedAt.ToLocalTime().ToString("HH:mm");
+                var dpsStr = FormatDps(h.Encounter.EncounterDps, this.config.RoundDpsToThousands);
+                var label = $"#{h.PullNumber}  {h.Encounter.Title}  ({h.Encounter.Duration} | {dpsStr})  [{timeStr}]##Hist{h.PullNumber}";
+                var selected = this.selectedHistoryPullNumber == h.PullNumber;
+                if (ImGui.Selectable(label, selected))
+                {
+                    this.selectedHistoryPullNumber = h.PullNumber;
+                }
+            }
+
+            ImGui.Separator();
+            if (ImGui.Selectable("Clear History"))
+            {
+                this.historyStore.Clear();
+                this.selectedHistoryPullNumber = null;
+            }
+        }
+        else
+        {
+            ImGui.Separator();
+            ImGui.TextColored(new Vector4(0.65f, 0.70f, 0.78f, 0.85f), "No previous encounters yet.");
+        }
+
+        ImGui.EndPopup();
     }
 
     private void UpdateJobAnimStateFromEncounter(EncounterData? encounter, DateTimeOffset now)
@@ -736,9 +880,32 @@ public sealed class MeterWindow : Window
         var rightX = maxPos.X - rightStatsWidth - 7f;
 
         // Clickable Death Recap button when the player has deaths
+        IReadOnlyList<DeathRecord>? historicalDeaths = null;
+        var historicalEntry = this.activeHistoricalEntry;
+        if (historicalEntry != null)
+        {
+            if (historicalEntry.DeathsByPlayer.TryGetValue(combatant.Name, out var foundHist))
+            {
+                historicalDeaths = foundHist;
+            }
+            else if (combatant.IsSelf)
+            {
+                foreach (var (_, list) in historicalEntry.DeathsByPlayer)
+                {
+                    if (list.Count > 0 && string.Equals(list[0].Job, combatant.Job, StringComparison.OrdinalIgnoreCase))
+                    {
+                        historicalDeaths = list;
+                        break;
+                    }
+                }
+            }
+        }
+
         var trackedDeaths = this.config.TestMode
             ? combatant.Deaths
-            : Math.Max(combatant.Deaths, this.deathRecapTracker.GetDeathCount(combatant.Name, combatant.IsSelf));
+            : historicalEntry != null
+                ? Math.Max(combatant.Deaths, historicalDeaths?.Count ?? 0)
+                : Math.Max(combatant.Deaths, this.deathRecapTracker.GetDeathCount(combatant.Name, combatant.IsSelf));
 
         var contentRightLimit = rightX;
         var deathBtnHovered = false;
@@ -759,7 +926,12 @@ public sealed class MeterWindow : Window
 
             if (ImGui.SmallButton($"{deathLabel}##DeathRecap_{rank}_{combatant.Name}"))
             {
-                this.openDeathRecapAction(combatant.Name, combatant.Job, combatant.IsSelf);
+                this.openDeathRecapAction(
+                    combatant.Name,
+                    combatant.Job,
+                    combatant.IsSelf,
+                    historicalEntry != null ? (historicalDeaths ?? Array.Empty<DeathRecord>()) : null,
+                    historicalEntry?.PullNumber);
             }
 
             if (ImGui.IsItemHovered())
