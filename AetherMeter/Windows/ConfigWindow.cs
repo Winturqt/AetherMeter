@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.Numerics;
+using AetherMeter.Data;
 using AetherMeter.Services;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Windowing;
@@ -94,6 +95,36 @@ public sealed class ConfigWindow : Window
             changed = true;
         }
 
+        var metricLabel = this.config.MetricMode switch
+        {
+            DpsMetricMode.Rdps => "rDPS (Estimated Raid DPS)",
+            DpsMetricMode.Adps => "aDPS (Adjusted DPS)",
+            _ => "DPS (Raw DPS)",
+        };
+        ImGui.SetNextItemWidth(220f);
+        if (ImGui.BeginCombo("Displayed Metric", metricLabel))
+        {
+            if (ImGui.Selectable("DPS (Raw DPS)", this.config.MetricMode == DpsMetricMode.Dps))
+            {
+                this.config.MetricMode = DpsMetricMode.Dps;
+                changed = true;
+            }
+
+            if (ImGui.Selectable("rDPS (Estimated Raid DPS)", this.config.MetricMode == DpsMetricMode.Rdps))
+            {
+                this.config.MetricMode = DpsMetricMode.Rdps;
+                changed = true;
+            }
+
+            if (ImGui.Selectable("aDPS (Adjusted DPS)", this.config.MetricMode == DpsMetricMode.Adps))
+            {
+                this.config.MetricMode = DpsMetricMode.Adps;
+                changed = true;
+            }
+
+            ImGui.EndCombo();
+        }
+
         var testMode = this.config.TestMode;
         if (ImGui.Checkbox("Test Mode (Show Sample 8-Player Raid Data)", ref testMode))
         {
@@ -124,6 +155,18 @@ public sealed class ConfigWindow : Window
             changed = true;
         }
 
+        var hideInSanctuaries = this.config.HideInSanctuaries;
+        if (ImGui.Checkbox("Hide in Sanctuaries / Cities / Housing", ref hideInSanctuaries))
+        {
+            this.config.HideInSanctuaries = hideInSanctuaries;
+            changed = true;
+        }
+
+        if (ImGui.IsItemHovered())
+        {
+            ImGui.SetTooltip("Automatically hides the meter in towns and housing, and reappears in duties or when hitting a striking dummy.");
+        }
+
         var anonymize = this.config.AnonymizeNames;
         if (ImGui.Checkbox("Anonymize Party Member Names", ref anonymize))
         {
@@ -152,6 +195,7 @@ public sealed class ConfigWindow : Window
         ImGui.BulletText("/am config           - Open this settings window");
         ImGui.BulletText("/am test             - Toggle Test Mode");
         ImGui.BulletText("/am lock             - Toggle window position/size lock");
+        ImGui.BulletText("/am mode             - Cycle DPS / rDPS / aDPS");
         ImGui.BulletText("/am reset            - Reset encounter");
         ImGui.BulletText("/am cactbot          - Toggle Cactbot overlay");
         ImGui.BulletText("/am cactbot config   - Open Cactbot Config window");
@@ -165,6 +209,26 @@ public sealed class ConfigWindow : Window
     private void DrawAppearanceTab()
     {
         var changed = false;
+
+        var currentPalette = ThemePresets.Get(this.config.Theme);
+        ImGui.SetNextItemWidth(200f);
+        if (ImGui.BeginCombo("Color Theme", currentPalette.DisplayName))
+        {
+            foreach (var theme in ThemePresets.AllThemes)
+            {
+                var palette = ThemePresets.Get(theme);
+                var selected = theme == this.config.Theme;
+                if (ImGui.Selectable(palette.DisplayName, selected))
+                {
+                    this.config.Theme = theme;
+                    changed = true;
+                }
+            }
+
+            ImGui.EndCombo();
+        }
+
+        ImGui.Separator();
 
         var showHeader = this.config.ShowHeader;
         if (ImGui.Checkbox("Show Encounter Header", ref showHeader))
@@ -215,9 +279,22 @@ public sealed class ConfigWindow : Window
             changed = true;
         }
 
+        var showTopCrown = this.config.ShowTopDpsCrown;
+        if (ImGui.Checkbox("Show #1 DPS Pixel Crown", ref showTopCrown))
+        {
+            this.config.ShowTopDpsCrown = showTopCrown;
+            changed = true;
+        }
+
         if (this.config.ShowJobAnimations && this.jobSpriteManager.AvailableJobs.Count > 0)
         {
-            ImGui.SameLine();
+            var showPartyAnim = this.config.ShowPartyJobAnimations;
+            if (ImGui.Checkbox("Show Pixel Sprites for All Party Members", ref showPartyAnim))
+            {
+                this.config.ShowPartyJobAnimations = showPartyAnim;
+                changed = true;
+            }
+
             ImGui.SetNextItemWidth(90f);
             if (ImGui.BeginCombo("Test Job", this.config.TestModePreviewJob))
             {

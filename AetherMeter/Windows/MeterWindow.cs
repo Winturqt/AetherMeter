@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Numerics;
 using AetherMeter.Data;
@@ -8,6 +9,8 @@ using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Interface.Textures;
 using Dalamud.Interface.Windowing;
 using Dalamud.Plugin.Services;
+using Lumina.Excel;
+using LuminaTerritory = Lumina.Excel.Sheets.TerritoryType;
 
 namespace AetherMeter.Windows;
 
@@ -17,10 +20,14 @@ public sealed class MeterWindow : Window
     private readonly NativeCombatParser nativeParser;
     private readonly OverlayWebSocketClient wsClient;
     private readonly JobSpriteManager jobSpriteManager;
+    private readonly DeathRecapTracker deathRecapTracker;
     private readonly ICondition condition;
+    private readonly IClientState clientState;
+    private readonly ExcelSheet<LuminaTerritory>? territorySheet;
     private readonly ITextureProvider textureProvider;
     private readonly Action openConfigAction;
     private readonly Action resetEncounterAction;
+    private readonly Action<string, string, bool> openDeathRecapAction;
     private readonly EncounterData mockEncounter = MockEncounterFactory.CreateSample();
     private EncounterData? cachedEncounter;
     private DateTimeOffset lastRefresh = DateTimeOffset.MinValue;
@@ -36,20 +43,28 @@ public sealed class MeterWindow : Window
         NativeCombatParser nativeParser,
         OverlayWebSocketClient wsClient,
         JobSpriteManager jobSpriteManager,
+        DeathRecapTracker deathRecapTracker,
         ICondition condition,
+        IClientState clientState,
+        IDataManager dataManager,
         ITextureProvider textureProvider,
         Action openConfigAction,
-        Action resetEncounterAction)
+        Action resetEncounterAction,
+        Action<string, string, bool> openDeathRecapAction)
         : base("AetherMeter###AetherMeterMain")
     {
         this.config = config;
         this.nativeParser = nativeParser;
         this.wsClient = wsClient;
         this.jobSpriteManager = jobSpriteManager;
+        this.deathRecapTracker = deathRecapTracker;
         this.condition = condition;
+        this.clientState = clientState;
+        this.territorySheet = dataManager.GetExcelSheet<LuminaTerritory>();
         this.textureProvider = textureProvider;
         this.openConfigAction = openConfigAction;
         this.resetEncounterAction = resetEncounterAction;
+        this.openDeathRecapAction = openDeathRecapAction;
 
         this.SizeConstraints = new WindowSizeConstraints
         {
@@ -82,7 +97,35 @@ public sealed class MeterWindow : Window
             return false;
         }
 
+        if (this.config.HideInSanctuaries && !this.config.TestMode && IsInSanctuaryTerritory())
+        {
+            var inCombat = this.condition[ConditionFlag.InCombat];
+            var recentDummyHit = (DateTimeOffset.UtcNow - this.nativeParser.LastLocalPlayerDamageAt).TotalSeconds < 30.0;
+            var activeEncounter = this.cachedEncounter is { IsActive: true };
+            if (!inCombat && !recentDummyHit && !activeEncounter)
+            {
+                return false;
+            }
+        }
+
         return true;
+    }
+
+    private bool IsInSanctuaryTerritory()
+    {
+        if (this.territorySheet == null)
+        {
+            return false;
+        }
+
+        var territoryId = this.clientState.TerritoryType;
+        if (territoryId == 0 || !this.territorySheet.TryGetRow(territoryId, out var row))
+        {
+            return false;
+        }
+
+        // 0 = Town/City, 13 = Housing Ward, 14 = Indoor Housing/Apartment/FC Room, 23 = Gold Saucer, 27 = Inn Room
+        return row.TerritoryIntendedUse.RowId is 0 or 13 or 14 or 23 or 27;
     }
 
     public override void PreDraw()
@@ -101,15 +144,17 @@ public sealed class MeterWindow : Window
 
         this.Flags = flags;
 
+        var theme = ThemePresets.Get(this.config.Theme);
         ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, 6f);
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, 0f);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, theme.BorderSize);
         ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(8f, 7f));
-        ImGui.PushStyleColor(ImGuiCol.WindowBg, new Vector4(0.07f, 0.08f, 0.11f, this.config.WindowOpacity));
+        ImGui.PushStyleColor(ImGuiCol.WindowBg, new Vector4(theme.WindowBgRgb.X, theme.WindowBgRgb.Y, theme.WindowBgRgb.Z, this.config.WindowOpacity));
+        ImGui.PushStyleColor(ImGuiCol.Border, theme.BorderColor);
     }
 
     public override void PostDraw()
     {
-        ImGui.PopStyleColor(1);
+        ImGui.PopStyleColor(2);
         ImGui.PopStyleVar(3);
     }
 
@@ -158,6 +203,29 @@ public sealed class MeterWindow : Window
                 this.openConfigAction();
             }
 
+            if (ImGui.BeginMenu("Metric Mode"))
+            {
+                if (ImGui.MenuItem("DPS (Raw)", string.Empty, this.config.MetricMode == DpsMetricMode.Dps))
+                {
+                    this.config.MetricMode = DpsMetricMode.Dps;
+                    this.config.Save();
+                }
+
+                if (ImGui.MenuItem("rDPS (Raid Est.)", string.Empty, this.config.MetricMode == DpsMetricMode.Rdps))
+                {
+                    this.config.MetricMode = DpsMetricMode.Rdps;
+                    this.config.Save();
+                }
+
+                if (ImGui.MenuItem("aDPS (Adjusted)", string.Empty, this.config.MetricMode == DpsMetricMode.Adps))
+                {
+                    this.config.MetricMode = DpsMetricMode.Adps;
+                    this.config.Save();
+                }
+
+                ImGui.EndMenu();
+            }
+
             if (ImGui.MenuItem("Personal Mode (Self Only)", string.Empty, this.config.ShowSelfOnly))
             {
                 this.config.ShowSelfOnly = !this.config.ShowSelfOnly;
@@ -190,12 +258,41 @@ public sealed class MeterWindow : Window
             return;
         }
 
+        var mode = this.config.MetricMode;
+        var sorted = new List<CombatantData>(encounter.Combatants.Count);
+        double totalMetricSum = 0d;
+
+        for (var i = 0; i < encounter.Combatants.Count; i++)
+        {
+            var c = encounter.Combatants[i];
+            if (!this.config.TestMode &&
+                this.config.DataSource == CombatDataSource.OverlayWebSocket &&
+                Math.Abs(c.Rdps - c.Dps) < 0.01d &&
+                Math.Abs(c.Adps - c.Dps) < 0.01d)
+            {
+                var (rdpsDelta, adpsDelta) = this.nativeParser.GetLiveBuffDpsDeltas(c.Name, c.IsSelf);
+                if (Math.Abs(rdpsDelta) > 0.01d || Math.Abs(adpsDelta) > 0.01d)
+                {
+                    c = c with
+                    {
+                        Rdps = Math.Max(0d, c.Dps + rdpsDelta),
+                        Adps = Math.Max(0d, c.Dps + adpsDelta),
+                    };
+                }
+            }
+
+            sorted.Add(c);
+            totalMetricSum += Math.Max(0d, c.GetMetricValue(mode));
+        }
+
+        sorted.Sort((a, b) => b.GetMetricValue(mode).CompareTo(a.GetMetricValue(mode)));
+
         if (this.config.ShowSelfOnly)
         {
             var selfIndex = -1;
-            for (var i = 0; i < encounter.Combatants.Count; i++)
+            for (var i = 0; i < sorted.Count; i++)
             {
-                if (encounter.Combatants[i].IsSelf)
+                if (sorted[i].IsSelf)
                 {
                     selfIndex = i;
                     break;
@@ -208,18 +305,18 @@ public sealed class MeterWindow : Window
                 return;
             }
 
-            var self = encounter.Combatants[selfIndex];
-            DrawCombatantBar(selfIndex + 1, self, Math.Max(self.Dps, 1d));
+            var self = sorted[selfIndex];
+            DrawCombatantBar(selfIndex + 1, self, Math.Max(self.GetMetricValue(mode), 1d), totalMetricSum, mode);
             return;
         }
 
         var maxRows = Math.Clamp(this.config.MaxCombatants, 1, 24);
-        var count = Math.Min(maxRows, encounter.Combatants.Count);
-        var topDps = Math.Max(encounter.Combatants[0].Dps, 1d);
+        var count = Math.Min(maxRows, sorted.Count);
+        var topDps = Math.Max(sorted[0].GetMetricValue(mode), 1d);
 
         for (var i = 0; i < count; i++)
         {
-            DrawCombatantBar(i + 1, encounter.Combatants[i], topDps);
+            DrawCombatantBar(i + 1, sorted[i], topDps, totalMetricSum, mode);
         }
     }
 
@@ -258,32 +355,36 @@ public sealed class MeterWindow : Window
         var rightText = $"{duration}  |  {totalDpsText}";
         var rightTextWidth = ImGui.CalcTextSize(rightText).X;
         var framePadX = ImGui.GetStyle().FramePadding.X * 2f;
+        var metricLabel = GetMetricShortLabel(this.config.MetricMode);
+        var metricBtnWidth = Math.Max(30f, ImGui.CalcTextSize(metricLabel).X + framePadX);
         var cfgBtnWidth = Math.Max(18f, ImGui.CalcTextSize("*").X + framePadX);
         var resetBtnWidth = Math.Max(18f, ImGui.CalcTextSize("R").X + framePadX);
         var showReset = !this.config.TestMode;
         var buttonGap = 4f;
-        var buttonReserve = showReset
-            ? resetBtnWidth + cfgBtnWidth + (buttonGap * 2f) + 4f
-            : cfgBtnWidth + buttonGap + 4f;
+        var buttonReserve = (showReset ? resetBtnWidth + buttonGap : 0f)
+            + metricBtnWidth + cfgBtnWidth + (buttonGap * 2f) + 4f;
         var contentRight = ImGui.GetWindowContentRegionMax().X;
         var maxTitleWidth = Math.Max(24f, availWidth - rightTextWidth - buttonReserve - 20f);
 
+        var theme = ThemePresets.Get(this.config.Theme);
         var clippedTitle = TruncateText(title, maxTitleWidth);
-        ImGui.TextColored(new Vector4(0.92f, 0.94f, 0.98f, 0.95f), clippedTitle);
+        ImGui.TextColored(theme.HeaderText, clippedTitle);
 
         var rightStartX = contentRight - rightTextWidth - buttonReserve;
         ImGui.SameLine(Math.Max(ImGui.GetCursorPosX() + 6f, rightStartX));
-        ImGui.TextColored(new Vector4(0.70f, 0.75f, 0.85f, 0.90f), rightText);
+        ImGui.TextColored(theme.SubtleText, rightText);
 
-        ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(1f, 1f, 1f, 0.06f));
+        ImGui.PushStyleColor(ImGuiCol.Button, theme.ButtonBg);
         ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(1f, 1f, 1f, 0.16f));
         ImGui.PushStyleColor(ImGuiCol.ButtonActive, new Vector4(1f, 1f, 1f, 0.24f));
 
         var cfgX = contentRight - cfgBtnWidth;
+        var nextLeftX = cfgX;
+
         if (showReset)
         {
-            var resetX = cfgX - buttonGap - resetBtnWidth;
-            ImGui.SameLine(resetX);
+            nextLeftX -= buttonGap + resetBtnWidth;
+            ImGui.SameLine(nextLeftX);
             if (ImGui.SmallButton("R##AetherMeterReset"))
             {
                 this.resetEncounterAction();
@@ -293,6 +394,19 @@ public sealed class MeterWindow : Window
             {
                 ImGui.SetTooltip("Reset Encounter (/am reset)");
             }
+        }
+
+        nextLeftX -= buttonGap + metricBtnWidth;
+        ImGui.SameLine(nextLeftX);
+        if (ImGui.SmallButton($"{metricLabel}##AetherMeterMetric"))
+        {
+            this.config.MetricMode = (DpsMetricMode)(((int)this.config.MetricMode + 1) % 3);
+            this.config.Save();
+        }
+
+        if (ImGui.IsItemHovered())
+        {
+            ImGui.SetTooltip("Click to cycle metric: DPS -> rDPS -> aDPS (/am mode)");
         }
 
         ImGui.SameLine(cfgX);
@@ -313,7 +427,7 @@ public sealed class MeterWindow : Window
         drawList.AddLine(
             new Vector2(cursor.X, sepY),
             new Vector2(cursor.X + availWidth, sepY),
-            ImGui.ColorConvertFloat4ToU32(new Vector4(1f, 1f, 1f, 0.10f)));
+            ImGui.ColorConvertFloat4ToU32(theme.Separator));
     }
 
     private EncounterData? GetDisplayEncounter()
@@ -379,24 +493,32 @@ public sealed class MeterWindow : Window
         this.lastSelfCdhPct = self.CritDirectHitPercent;
     }
 
-    private JobAnimState GetCurrentJobAnimState()
+    private JobAnimState GetJobAnimStateForCombatant(CombatantData combatant, int rank)
     {
         if (this.config.TestMode)
         {
-            // Demo all 3 states in Test Mode: 2.5s Attack -> 1.8s CDH Burst -> 2.5s Defend.
-            var cycle = ImGui.GetTime() % 6.8;
+            // Demo all 3 states in Test Mode, staggered slightly per rank so party members don't move in unison.
+            var cycle = (ImGui.GetTime() + ((rank - 1) * 0.65)) % 6.8;
             if (cycle < 2.5) return JobAnimState.Attack;
             if (cycle < 4.3) return JobAnimState.CdhBurst;
             return JobAnimState.Defend;
         }
 
         var now = DateTimeOffset.UtcNow;
-        if (now < this.cdhBurstUntil)
+        if (combatant.IsSelf)
+        {
+            if (now < this.cdhBurstUntil)
+            {
+                return JobAnimState.CdhBurst;
+            }
+        }
+
+        var (lastAction, lastCdh) = this.nativeParser.GetPlayerAnimTimings(combatant.Name, combatant.IsSelf);
+        if (!combatant.IsSelf && lastCdh != DateTimeOffset.MinValue && (now - lastCdh).TotalSeconds < 1.3d)
         {
             return JobAnimState.CdhBurst;
         }
 
-        var lastAction = this.nativeParser.LastLocalPlayerActionAt;
         if (lastAction == DateTimeOffset.MinValue)
         {
             return this.condition[ConditionFlag.InCombat] ? JobAnimState.Defend : JobAnimState.Idle;
@@ -416,10 +538,10 @@ public sealed class MeterWindow : Window
         return JobAnimState.Idle;
     }
 
-    private void DrawJobSprite(ImDrawListPtr drawList, JobSpriteSet spriteSet, Vector2 barPos, Vector2 barMax, float fillRightX, float minX, float maxRightX)
+    private void DrawJobSprite(ImDrawListPtr drawList, JobSpriteSet spriteSet, CombatantData combatant, int rank, Vector2 barPos, Vector2 barMax, float fillRightX, float minX, float maxRightX)
     {
-        var state = GetCurrentJobAnimState();
-        var time = ImGui.GetTime();
+        var state = GetJobAnimStateForCombatant(combatant, rank);
+        var time = ImGui.GetTime() + ((rank - 1) * 0.17);
 
         IReadOnlyList<ISharedImmediateTexture> frames;
         double frameDuration;
@@ -509,7 +631,7 @@ public sealed class MeterWindow : Window
         ImGui.TextColored(new Vector4(0.68f, 0.72f, 0.80f, 0.85f), message);
     }
 
-    private void DrawCombatantBar(int rank, CombatantData combatant, double topDps)
+    private void DrawCombatantBar(int rank, CombatantData combatant, double topDps, double totalMetricSum, DpsMetricMode metricMode)
     {
         var drawList = ImGui.GetWindowDrawList();
         var availWidth = ImGui.GetContentRegionAvail().X;
@@ -517,14 +639,15 @@ public sealed class MeterWindow : Window
         var pos = ImGui.GetCursorScreenPos();
         var maxPos = new Vector2(pos.X + availWidth, pos.Y + barHeight);
 
+        var theme = ThemePresets.Get(this.config.Theme);
         var jobKey = combatant.IsSelf && this.config.TestMode && !string.IsNullOrWhiteSpace(this.config.TestModePreviewJob)
             ? this.config.TestModePreviewJob
             : combatant.Job;
         var jobInfo = JobMeta.Get(jobKey);
-        var spriteSet = combatant.IsSelf && this.config.ShowJobAnimations
-            ? this.jobSpriteManager.GetForJob(jobKey)
-            : null;
-        var targetRatio = (float)Math.Clamp(combatant.Dps / topDps, 0.02d, 1d);
+        var allowSprite = this.config.ShowJobAnimations && (combatant.IsSelf || this.config.ShowPartyJobAnimations);
+        var spriteSet = allowSprite ? this.jobSpriteManager.GetForJob(jobKey) : null;
+        var displayedDps = combatant.GetMetricValue(metricMode);
+        var targetRatio = (float)Math.Clamp(displayedDps / topDps, 0.02d, 1d);
         var ratio = targetRatio;
         if (combatant.IsSelf && spriteSet != null)
         {
@@ -537,7 +660,7 @@ public sealed class MeterWindow : Window
         drawList.AddRectFilled(
             pos,
             maxPos,
-            ImGui.ColorConvertFloat4ToU32(new Vector4(1f, 1f, 1f, 0.06f)),
+            ImGui.ColorConvertFloat4ToU32(theme.BarTrack),
             4f);
 
         // Filled job-colored bar
@@ -551,18 +674,16 @@ public sealed class MeterWindow : Window
             drawList.AddRect(
                 pos,
                 maxPos,
-                ImGui.ColorConvertFloat4ToU32(new Vector4(1f, 1f, 1f, 0.45f)),
+                ImGui.ColorConvertFloat4ToU32(theme.SelfBorder),
                 4f,
                 ImDrawFlags.None,
                 1.2f);
         }
 
-        // Reserve hit area for hover tooltips
+        // Reserve hit area for hover tooltips (and save cursor for optional Death Recap button)
+        var rowStartCursor = ImGui.GetCursorPos();
         ImGui.Dummy(new Vector2(availWidth, barHeight));
-        if (ImGui.IsItemHovered())
-        {
-            DrawCombatantTooltip(combatant, jobInfo);
-        }
+        var rowHovered = ImGui.IsItemHovered();
 
         // Content overlay inside the bar
         var textColor = ImGui.ColorConvertFloat4ToU32(new Vector4(0.98f, 0.98f, 1f, 1f));
@@ -582,9 +703,62 @@ public sealed class MeterWindow : Window
             }
         }
 
-        var rightStats = BuildRightStats(combatant);
+        if (rank == 1 && this.config.ShowTopDpsCrown)
+        {
+            var crownSize = Math.Clamp(barHeight * 0.58f, 11f, 18f);
+            var crownPos = new Vector2(leftX, pos.Y + ((barHeight - crownSize) * 0.5f));
+            DrawPixelCrown(drawList, crownPos, crownSize);
+            leftX += crownSize + 4f;
+        }
+
+        var rightStats = BuildRightStats(combatant, metricMode, totalMetricSum);
         var rightStatsWidth = ImGui.CalcTextSize(rightStats).X;
         var rightX = maxPos.X - rightStatsWidth - 7f;
+
+        // Clickable Death Recap button when the player has deaths
+        var trackedDeaths = this.config.TestMode
+            ? combatant.Deaths
+            : Math.Max(combatant.Deaths, this.deathRecapTracker.GetDeathCount(combatant.Name, combatant.IsSelf));
+
+        var contentRightLimit = rightX;
+        var deathBtnHovered = false;
+        if (trackedDeaths > 0)
+        {
+            var deathLabel = $"D:{trackedDeaths}";
+            var deathBtnWidth = ImGui.CalcTextSize(deathLabel).X + (ImGui.GetStyle().FramePadding.X * 2f) + 2f;
+            var deathBtnHeight = ImGui.GetTextLineHeight() + 2f;
+            var deathBtnScreenX = rightX - deathBtnWidth - 6f;
+            var deathBtnScreenY = pos.Y + ((barHeight - deathBtnHeight) * 0.5f);
+
+            var savedCursor = ImGui.GetCursorPos();
+            ImGui.SetCursorScreenPos(new Vector2(deathBtnScreenX, deathBtnScreenY));
+            ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.75f, 0.16f, 0.20f, 0.85f));
+            ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.92f, 0.22f, 0.26f, 0.95f));
+            ImGui.PushStyleColor(ImGuiCol.ButtonActive, new Vector4(0.65f, 0.12f, 0.16f, 1f));
+            ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, 3f);
+
+            if (ImGui.SmallButton($"{deathLabel}##DeathRecap_{rank}_{combatant.Name}"))
+            {
+                this.openDeathRecapAction(combatant.Name, combatant.Job, combatant.IsSelf);
+            }
+
+            if (ImGui.IsItemHovered())
+            {
+                deathBtnHovered = true;
+                ImGui.SetTooltip($"{trackedDeaths} death(s) — Click to view last 10s Death Recap");
+            }
+
+            ImGui.PopStyleVar(1);
+            ImGui.PopStyleColor(3);
+            ImGui.SetCursorPos(savedCursor);
+
+            contentRightLimit = deathBtnScreenX - 4f;
+        }
+
+        if (rowHovered && !deathBtnHovered)
+        {
+            DrawCombatantTooltip(combatant, jobInfo);
+        }
 
         var displayName = this.config.AnonymizeNames
             ? (combatant.IsSelf ? "YOU" : jobInfo.Name)
@@ -593,7 +767,7 @@ public sealed class MeterWindow : Window
         var label = this.config.ShowRankNumbers ? $"{rank}. {displayName}" : displayName;
         var showJobSprite = spriteSet != null;
         var spriteReserve = showJobSprite ? Math.Clamp(barHeight * 1.25f, 22f, 52f) + 6f : 0f;
-        var maxNameWidth = Math.Max(30f, rightX - leftX - spriteReserve - 8f);
+        var maxNameWidth = Math.Max(26f, contentRightLimit - leftX - spriteReserve - 8f);
         label = TruncateText(label, maxNameWidth);
 
         DrawShadowedText(drawList, new Vector2(leftX, textY), label, textColor, shadowColor);
@@ -601,7 +775,7 @@ public sealed class MeterWindow : Window
         if (showJobSprite)
         {
             var labelEndX = leftX + ImGui.CalcTextSize(label).X + 4f;
-            DrawJobSprite(drawList, spriteSet!, pos, maxPos, fillMax.X, labelEndX, rightX);
+            DrawJobSprite(drawList, spriteSet!, combatant, rank, pos, maxPos, fillMax.X, labelEndX, contentRightLimit);
         }
 
         DrawShadowedText(drawList, new Vector2(rightX, textY), rightStats, textColor, shadowColor);
@@ -612,20 +786,64 @@ public sealed class MeterWindow : Window
         }
     }
 
-    private string BuildRightStats(CombatantData c)
+    private static void DrawPixelCrown(ImDrawListPtr drawList, Vector2 origin, float size)
     {
-        var dps = FormatDps(c.Dps, this.config.RoundDpsToThousands);
-        var pct = this.config.ShowDamagePercent ? $"  ({c.DamagePercent:0.0}%)" : string.Empty;
+        // Crisp 7x5 pixel-art golden crown with ruby & sapphire jewels
+        var px = size / 7f;
+        var yOff = (size - (5f * px)) * 0.5f;
+        var gold = ImGui.ColorConvertFloat4ToU32(new Vector4(1.00f, 0.84f, 0.22f, 1f));
+        var bright = ImGui.ColorConvertFloat4ToU32(new Vector4(1.00f, 0.95f, 0.60f, 1f));
+        var shade = ImGui.ColorConvertFloat4ToU32(new Vector4(0.76f, 0.54f, 0.08f, 1f));
+        var ruby = ImGui.ColorConvertFloat4ToU32(new Vector4(0.95f, 0.20f, 0.28f, 1f));
+        var outline = ImGui.ColorConvertFloat4ToU32(new Vector4(0.18f, 0.12f, 0.04f, 0.95f));
+
+        void Plot(int gx, int gy, uint col)
+        {
+            var p0 = new Vector2(origin.X + (gx * px), origin.Y + yOff + (gy * px));
+            drawList.AddRectFilled(p0, p0 + new Vector2(px + 0.4f, px + 0.4f), col);
+        }
+
+        // Base outline shadow
+        drawList.AddRectFilled(
+            new Vector2(origin.X - 0.5f, origin.Y + yOff + (4f * px)),
+            new Vector2(origin.X + (7f * px) + 0.5f, origin.Y + yOff + (5f * px) + 0.8f),
+            outline);
+
+        // Crown peaks (row 0 & 1)
+        Plot(0, 0, bright); Plot(3, 0, bright); Plot(6, 0, bright);
+        Plot(0, 1, gold);   Plot(1, 1, gold);   Plot(3, 1, gold); Plot(5, 1, gold); Plot(6, 1, gold);
+        // Body (row 2 & 3)
+        for (var x = 0; x < 7; x++) Plot(x, 2, gold);
+        Plot(0, 3, gold); Plot(1, 3, gold); Plot(2, 3, gold); Plot(3, 3, ruby); Plot(4, 3, gold); Plot(5, 3, gold); Plot(6, 3, gold);
+        // Band (row 4)
+        for (var x = 0; x < 7; x++) Plot(x, 4, shade);
+    }
+
+    private string BuildRightStats(CombatantData c, DpsMetricMode metricMode, double totalMetricSum)
+    {
+        var metricVal = c.GetMetricValue(metricMode);
+        var dps = FormatDps(metricVal, this.config.RoundDpsToThousands);
+        var sharePct = metricMode == DpsMetricMode.Dps
+            ? c.DamagePercent
+            : (totalMetricSum > 0d ? (metricVal * 100d) / totalMetricSum : 0d);
+        var pct = this.config.ShowDamagePercent ? $"  ({sharePct:0.0}%)" : string.Empty;
         var critDh = this.config.ShowCritDh ? $"  {c.CritPercent:0}%/{c.DirectHitPercent:0}%" : string.Empty;
         return $"{dps}{pct}{critDh}";
     }
+
+    private static string GetMetricShortLabel(DpsMetricMode mode) => mode switch
+    {
+        DpsMetricMode.Rdps => "rDPS",
+        DpsMetricMode.Adps => "aDPS",
+        _ => "DPS",
+    };
 
     private static void DrawCombatantTooltip(CombatantData c, JobInfo jobInfo)
     {
         ImGui.BeginTooltip();
         ImGui.Text($"{c.Name} ({jobInfo.Name})");
         ImGui.Separator();
-        ImGui.Text($"DPS: {c.Dps:N1}");
+        ImGui.Text($"DPS: {c.Dps:N1}  |  rDPS: {c.Rdps:N1}  |  aDPS: {c.Adps:N1}");
         ImGui.Text($"Total Damage: {c.Damage:N0} ({c.DamagePercent:0.0}%)");
         ImGui.Text($"Crit: {c.CritPercent:0.0}%  |  DH: {c.DirectHitPercent:0.0}%  |  CDH: {c.CritDirectHitPercent:0.0}%");
         if (!string.IsNullOrWhiteSpace(c.MaxHit))

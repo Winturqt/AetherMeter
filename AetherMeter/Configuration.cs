@@ -1,4 +1,5 @@
 using System;
+using AetherMeter.Data;
 using Dalamud.Configuration;
 using Dalamud.Plugin;
 
@@ -8,6 +9,13 @@ public enum CombatDataSource
 {
     NativeStandalone = 0,
     OverlayWebSocket = 1,
+}
+
+public enum DpsMetricMode
+{
+    Dps = 0,
+    Rdps = 1,
+    Adps = 2,
 }
 
 [Serializable]
@@ -27,9 +35,11 @@ public sealed class Configuration : IPluginConfiguration
 
     // Visibility & Behavior
     public bool ShowMeter { get; set; } = true;
+    public DpsMetricMode MetricMode { get; set; } = DpsMetricMode.Dps;
     public bool TestMode { get; set; } = false;
     public bool HideOutOfCombat { get; set; } = false;
     public bool HideInCutscenes { get; set; } = true;
+    public bool HideInSanctuaries { get; set; } = false;
     public bool LockWindow { get; set; } = false;
     public bool AnonymizeNames { get; set; } = false;
     public bool ShowSelfOnly { get; set; } = false;
@@ -43,6 +53,9 @@ public sealed class Configuration : IPluginConfiguration
     public bool ShowCritDh { get; set; } = false;
     public bool RoundDpsToThousands { get; set; } = true;
     public bool ShowJobAnimations { get; set; } = true;
+    public bool ShowPartyJobAnimations { get; set; } = false;
+    public bool ShowTopDpsCrown { get; set; } = true;
+    public MeterTheme Theme { get; set; } = MeterTheme.AetherSlate;
     public bool UseCustomSprites { get; set; } = true;
     public string CustomSpritesPath { get; set; } = string.Empty;
     public string TestModePreviewJob { get; set; } = "PLD";

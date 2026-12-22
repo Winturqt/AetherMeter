@@ -279,6 +279,10 @@ public sealed class OverlayWebSocketClient : IDisposable
                     var name = GetString(c, "name", entry.Name);
                     var job = GetString(c, "Job", GetString(c, "JOB", string.Empty));
                     var dps = GetDouble(c, "ENCDPS", "encdps", "dps");
+                    var rdpsRaw = GetDouble(c, "rdps", "rDPS", "RDPS");
+                    var adpsRaw = GetDouble(c, "adps", "aDPS", "ADPS");
+                    var rdps = rdpsRaw > 0d ? rdpsRaw : dps;
+                    var adps = adpsRaw > 0d ? adpsRaw : dps;
                     var damage = (long)GetDouble(c, "damage");
                     var damagePct = GetDouble(c, "damage%", "damage-pct");
                     var critPct = GetDouble(c, "crithit%", "crit-pct");
@@ -298,6 +302,8 @@ public sealed class OverlayWebSocketClient : IDisposable
                         Name: name,
                         Job: job,
                         Dps: dps,
+                        Rdps: rdps,
+                        Adps: adps,
                         Damage: damage,
                         DamagePercent: damagePct,
                         CritPercent: critPct,

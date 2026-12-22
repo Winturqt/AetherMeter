@@ -16,6 +16,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly IDalamudPluginInterface pluginInterface;
     private readonly ICommandManager commandManager;
     private readonly Configuration configuration;
+    private readonly DeathRecapTracker deathRecapTracker;
     private readonly NativeCombatParser nativeParser;
     private readonly OverlayWebSocketClient wsClient;
     private readonly JobSpriteManager jobSpriteManager;
@@ -23,11 +24,14 @@ public sealed class Plugin : IDalamudPlugin
     private readonly WindowSystem windowSystem = new("AetherMeter");
     private readonly MeterWindow meterWindow;
     private readonly ConfigWindow configWindow;
+    private readonly DeathRecapWindow deathRecapWindow;
 
     public Plugin(
         IDalamudPluginInterface pluginInterface,
         ICommandManager commandManager,
         ICondition condition,
+        IClientState clientState,
+        IFramework framework,
         ITextureProvider textureProvider,
         IGameInteropProvider gameInteropProvider,
         IObjectTable objectTable,
@@ -52,7 +56,8 @@ public sealed class Plugin : IDalamudPlugin
             this.configuration.Initialize(this.pluginInterface);
         }
 
-        this.nativeParser = new NativeCombatParser(gameInteropProvider, objectTable, partyList, dataManager, log)
+        this.deathRecapTracker = new DeathRecapTracker(framework, objectTable, partyList);
+        this.nativeParser = new NativeCombatParser(gameInteropProvider, objectTable, partyList, dataManager, this.deathRecapTracker, log)
         {
             PartyAndSelfOnly = this.configuration.NativePartyAndSelfOnly,
             OwnDoTsOnly = this.configuration.NativeOwnDoTsOnly,
@@ -84,21 +89,27 @@ public sealed class Plugin : IDalamudPlugin
             this.cactbotManager.SetOverlayEnabled(true);
         }
 
+        this.deathRecapWindow = new DeathRecapWindow(this.configuration, this.deathRecapTracker);
         this.configWindow = new ConfigWindow(this.configuration, this.nativeParser, this.wsClient, this.jobSpriteManager, this.cactbotManager, ResetEncounter);
         this.meterWindow = new MeterWindow(
             this.configuration,
             this.nativeParser,
             this.wsClient,
             this.jobSpriteManager,
+            this.deathRecapTracker,
             condition,
+            clientState,
+            dataManager,
             textureProvider,
             () => this.configWindow.IsOpen = true,
-            ResetEncounter);
+            ResetEncounter,
+            (name, job, isSelf) => this.deathRecapWindow.OpenForPlayer(name, job, isSelf));
 
         this.meterWindow.IsOpen = true;
 
         this.windowSystem.AddWindow(this.meterWindow);
         this.windowSystem.AddWindow(this.configWindow);
+        this.windowSystem.AddWindow(this.deathRecapWindow);
 
         var commandInfo = new CommandInfo(OnCommand)
         {
@@ -131,6 +142,11 @@ public sealed class Plugin : IDalamudPlugin
 
             case "lock":
                 this.configuration.LockWindow = !this.configuration.LockWindow;
+                this.configuration.Save();
+                break;
+
+            case "mode":
+                this.configuration.MetricMode = (DpsMetricMode)(((int)this.configuration.MetricMode + 1) % 3);
                 this.configuration.Save();
                 break;
 
@@ -189,6 +205,7 @@ public sealed class Plugin : IDalamudPlugin
         this.windowSystem.RemoveAllWindows();
         this.cactbotManager.Dispose();
         this.nativeParser.Dispose();
+        this.deathRecapTracker.Dispose();
         this.wsClient.Dispose();
     }
 }
